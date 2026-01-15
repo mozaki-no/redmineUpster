@@ -14,15 +14,16 @@ import org.springframework.transaction.annotation.Transactional;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
-import mozaki.redmineUpster.config.RedmineProperties;
 import mozaki.redmineUpster.domain.DiffEntity;
 import mozaki.redmineUpster.domain.DiffItemEntity;
 import mozaki.redmineUpster.domain.IssueLinkEntity;
+import mozaki.redmineUpster.domain.RedmineProjectEntity;
 import mozaki.redmineUpster.domain.RunEntity;
 import mozaki.redmineUpster.domain.RunLogEntity;
 import mozaki.redmineUpster.repository.DiffItemRepository;
 import mozaki.redmineUpster.repository.DiffRepository;
 import mozaki.redmineUpster.repository.IssueLinkRepository;
+import mozaki.redmineUpster.repository.RedmineProjectRepository;
 import mozaki.redmineUpster.repository.RunLogRepository;
 import mozaki.redmineUpster.repository.RunRepository;
 import mozaki.redmineUpster.util.DateParser;
@@ -34,29 +35,42 @@ public class RunService {
 	private final DiffRepository diffRepository;
 	private final DiffItemRepository diffItemRepository;
 	private final IssueLinkRepository issueLinkRepository;
+	private final RedmineProjectRepository redmineProjectRepository;
 	private final ConfigService configService;
-	private final RedmineClient redmineClient;
-	private final RedmineProperties redmineProperties;
+	private final RedmineClientFactory redmineClientFactory;
 	private final ObjectMapper objectMapper;
 
 	public RunService(RunRepository runRepository, RunLogRepository runLogRepository, DiffRepository diffRepository,
-			DiffItemRepository diffItemRepository, IssueLinkRepository issueLinkRepository, ConfigService configService,
-			RedmineClient redmineClient, RedmineProperties redmineProperties, ObjectMapper objectMapper) {
+			DiffItemRepository diffItemRepository, IssueLinkRepository issueLinkRepository,
+			RedmineProjectRepository redmineProjectRepository, ConfigService configService,
+			RedmineClientFactory redmineClientFactory, ObjectMapper objectMapper) {
 		this.runRepository = runRepository;
 		this.runLogRepository = runLogRepository;
 		this.diffRepository = diffRepository;
 		this.diffItemRepository = diffItemRepository;
 		this.issueLinkRepository = issueLinkRepository;
+		this.redmineProjectRepository = redmineProjectRepository;
 		this.configService = configService;
-		this.redmineClient = redmineClient;
-		this.redmineProperties = redmineProperties;
+		this.redmineClientFactory = redmineClientFactory;
 		this.objectMapper = objectMapper;
 	}
 
 	@Transactional
 	public RunEntity runDiff(Long diffId, boolean dryRun) {
+		return runDiff(diffId, dryRun, null);
+	}
+
+	@Transactional
+	public RunEntity runDiff(Long diffId, boolean dryRun, Long redmineProjectId) {
 		DiffEntity diff = diffRepository.findById(diffId)
 				.orElseThrow(() -> new IllegalArgumentException("diff not found: " + diffId));
+
+		// プロジェクトの解決: 引数 > Diff > デフォルト
+		RedmineProjectEntity project = resolveProject(redmineProjectId, diff);
+		RedmineClient client = project != null
+				? redmineClientFactory.createClient(project)
+				: redmineClientFactory.createDefaultClient();
+
 		RunEntity run = runRepository.save(new RunEntity(diff, dryRun, "RUNNING"));
 		Map<String, String> configMap = configService.getConfigMap();
 		Map<String, String> customFieldMap = parseCustomFieldMap(configMap);
@@ -72,25 +86,26 @@ public class RunService {
 					log(run, "INFO", "DRY_RUN " + item.getAction() + " " + item.getExternalKey() + " " + item.getSubject());
 					continue;
 				}
-				Map<String, Object> issuePayload = buildIssuePayload(item, configMap, customFieldMap, createdIssueIds);
+				Map<String, Object> issuePayload = buildIssuePayload(item, client, configMap, customFieldMap, createdIssueIds, project);
 				if ("CREATE".equalsIgnoreCase(item.getAction())) {
-					Long issueId = redmineClient.createIssue(issuePayload);
+					Long issueId = client.createIssue(issuePayload);
 					if (issueId == null) {
 						hasErrors = true;
 						log(run, "ERROR", "create failed: " + item.getExternalKey());
 						continue;
 					}
-					issueLinkRepository.save(new IssueLinkEntity(item.getExternalKey(), issueId));
+					IssueLinkEntity link = new IssueLinkEntity(item.getExternalKey(), issueId, project);
+					issueLinkRepository.save(link);
 					createdIssueIds.put(item.getExternalKey(), issueId);
 					log(run, "INFO", "created issue " + issueId + " for " + item.getExternalKey());
 				} else {
-					Optional<IssueLinkEntity> link = issueLinkRepository.findByExternalKey(item.getExternalKey());
+					Optional<IssueLinkEntity> link = findIssueLink(item.getExternalKey(), project);
 					if (link.isEmpty()) {
 						hasErrors = true;
 						log(run, "ERROR", "missing issue link for " + item.getExternalKey());
 						continue;
 					}
-					redmineClient.updateIssue(link.get().getIssueId(), issuePayload);
+					client.updateIssue(link.get().getIssueId(), issuePayload);
 					log(run, "INFO", "updated issue " + link.get().getIssueId() + " for " + item.getExternalKey());
 				}
 			} catch (RuntimeException ex) {
@@ -104,10 +119,27 @@ public class RunService {
 		return runRepository.save(run);
 	}
 
-	private Map<String, Object> buildIssuePayload(DiffItemEntity item, Map<String, String> configMap,
-			Map<String, String> customFieldMap, Map<String, Long> createdIssueIds) {
+	private RedmineProjectEntity resolveProject(Long redmineProjectId, DiffEntity diff) {
+		if (redmineProjectId != null) {
+			return redmineProjectRepository.findById(redmineProjectId).orElse(null);
+		}
+		if (diff.getRedmineProject() != null) {
+			return diff.getRedmineProject();
+		}
+		return redmineProjectRepository.findByIsDefaultTrue().orElse(null);
+	}
+
+	private Optional<IssueLinkEntity> findIssueLink(String externalKey, RedmineProjectEntity project) {
+		if (project != null) {
+			return issueLinkRepository.findByExternalKeyAndRedmineProject(externalKey, project);
+		}
+		return issueLinkRepository.findByExternalKey(externalKey);
+	}
+
+	private Map<String, Object> buildIssuePayload(DiffItemEntity item, RedmineClient client, Map<String, String> configMap,
+			Map<String, String> customFieldMap, Map<String, Long> createdIssueIds, RedmineProjectEntity project) {
 		Map<String, Object> issue = new HashMap<>();
-		String projectId = redmineProperties.getProjectId();
+		String projectId = client.getProjectId();
 		if (projectId == null || projectId.isBlank()) {
 			throw new IllegalStateException("redmine.project-id is not configured");
 		}
@@ -131,7 +163,7 @@ public class RunService {
 			issue.put("due_date", dueDate);
 		}
 
-		Long parentIssueId = resolveParentIssueId(item.getParentKey(), createdIssueIds);
+		Long parentIssueId = resolveParentIssueId(item.getParentKey(), createdIssueIds, project);
 		if (parentIssueId != null) {
 			issue.put("parent_issue_id", parentIssueId);
 		}
@@ -163,7 +195,7 @@ public class RunService {
 		return issue;
 	}
 
-	private Long resolveParentIssueId(String parentKey, Map<String, Long> createdIssueIds) {
+	private Long resolveParentIssueId(String parentKey, Map<String, Long> createdIssueIds, RedmineProjectEntity project) {
 		if (parentKey == null || parentKey.isBlank()) {
 			return null;
 		}
@@ -171,7 +203,7 @@ public class RunService {
 		if (created != null) {
 			return created;
 		}
-		Optional<IssueLinkEntity> link = issueLinkRepository.findByExternalKey(parentKey);
+		Optional<IssueLinkEntity> link = findIssueLink(parentKey, project);
 		return link.map(IssueLinkEntity::getIssueId).orElse(null);
 	}
 
