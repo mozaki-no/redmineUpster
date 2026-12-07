@@ -470,6 +470,12 @@ public class SyncConfigProperties {
 		 * 論理削除時に設定するステータスID（未設定の場合は変更しない）。
 		 */
 		private Integer statusId;
+
+		/**
+		 * true なら、作成者が API キーのユーザーでないチケット（Redmine の画面で手動作成したもの）は
+		 * Excel になくても論理削除しない（未設定・false は従来どおり論理削除する）。
+		 */
+		private Boolean keepManualIssues;
 	}
 
 	/**

@@ -531,8 +531,11 @@ public class SettingsWindow extends JFrame {
         form.row("ステータスの対応表", mapTable("sync.status.statusMap", "ステータス名（WBS）", "Redmine のステータス（番号または名前）", false),
                 "WBS のステータス名 → Redmine のステータス番号。ここにない名前は Redmine のステータス名から探す");
         form.number("削除扱いのステータス番号", "sync.deletion.statusId", "（なし＝警告のみ）",
-                "Excel から消えたチケット（Redmine で手動作成したものを含む）を、このステータスに変更する。"
+                "Excel にないチケット（下のチェックがオフなら Redmine で手動作成したものを含む）を、このステータスに変更する。"
                         + "空欄なら候補をログに警告として出すだけで何も変更しない");
+        form.check("Redmineで手動作成したチケットは論理削除しない", "sync.deletion.keepManualIssues", false,
+                "オン: 作成者が API キーのユーザーでないチケット（Redmine の画面で手動作成したもの）は Excel になくても論理削除しない。"
+                        + "API キーと同じアカウントで手動作成したチケットは区別できない");
         form.row("トラッカーの対応表", mapTable("sync.trackerMap", "トラッカー名（WBS）", "トラッカーID（番号）", true),
                 "トラッカー列の名前 → トラッカーID。ここにない名前は Redmine のトラッカー名から自動で探す");
         return form.panel();

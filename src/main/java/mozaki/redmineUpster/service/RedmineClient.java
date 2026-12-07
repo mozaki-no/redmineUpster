@@ -216,6 +216,26 @@ public class RedmineClient {
 	}
 
 	/**
+	 * API キーのユーザーのIDを取得します（GET /users/current.json）。
+	 *
+	 * @return ユーザーID
+	 * @throws IllegalStateException 応答にユーザーIDがない場合
+	 * @throws org.springframework.web.client.RestClientException 通信・4xx/5xx の場合
+	 */
+	@SuppressWarnings("rawtypes")
+	public Long getCurrentUserId() {
+		String url = baseUrl + "/users/current.json";
+		debugLog("Request URL: GET " + url);
+		ResponseEntity<Map> response = restTemplate.exchange(url, HttpMethod.GET, buildEntity(null), Map.class);
+		Map body = response.getBody();
+		if (body != null && body.get("user") instanceof Map user && user.get("id") instanceof Number id) {
+			debugLog("Current user: id=" + id + " login=" + user.get("login"));
+			return id.longValue();
+		}
+		throw new IllegalStateException("/users/current.json の応答にユーザーIDがありません");
+	}
+
+	/**
 	 * 同期先プロジェクトの数値IDを取得します。
 	 * <p>
 	 * 設定のprojectIdが数値ならそのまま、識別子（文字列）なら
