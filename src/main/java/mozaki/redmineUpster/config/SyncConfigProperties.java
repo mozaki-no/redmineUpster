@@ -63,6 +63,47 @@ public class SyncConfigProperties {
 		 * 同期設定。
 		 */
 		private SyncConfig sync;
+
+		/**
+		 * 全内容のバックアップ（--backup）の設定。設定ファイル全体の fullBackup に、
+		 * プロジェクトの sync.fullBackup を項目ごとに重ねたもの（どちらもなければ既定値）。
+		 */
+		private FullBackupConfig fullBackup = new FullBackupConfig();
+
+		/**
+		 * バックアップ（.bak）の保存先フォルダ（絶対パスに解決済み）。
+		 * プロジェクトの sync.backup.dir、なければ設定ファイル全体の backup.dir。null なら元のファイルと同じフォルダ。
+		 */
+		private String backupDir;
+	}
+
+	/**
+	 * 全内容のバックアップ（--backup）の設定。
+	 * <p>
+	 * 同期の .bak（書き戻し前の退避）とは別のもの。プロジェクトの中身をすべて読み取り専用の .xlsx に書き出します。
+	 * </p>
+	 */
+	@Data
+	public static class FullBackupConfig {
+		/** 出力先フォルダ（絶対パスに解決済み。null ならカレントディレクトリの backup） */
+		private String dir;
+		/** 残す世代数（プロジェクトごと。0 ならすべて残す） */
+		private int keep;
+		/** 履歴（注記・変更内容）とウォッチャーを出力する（チケットごとに1回の取得が必要） */
+		private boolean journals = true;
+		/** 添付ファイルをダウンロードする（一覧のシートは常に出力） */
+		private boolean attachments = true;
+		/** 作業時間を出力する */
+		private boolean timeEntries = true;
+		/** Wiki を出力する */
+		private boolean wiki = true;
+		/** チケットの詳細（履歴）を同時に取得する数（1〜16） */
+		private int threads = 4;
+		/**
+		 * Redmine の全プロジェクト（設定にないものも。API キーで見えるもの）をバックアップする
+		 * （--all-redmine-projects と同じ。選んだプロジェクト（--project または既定）の値を使う）
+		 */
+		private boolean allRedmineProjects;
 	}
 
 	/**
@@ -88,6 +129,11 @@ public class SyncConfigProperties {
 		 * 同期対象のRedmineプロジェクトID。
 		 */
 		private String projectId;
+
+		/**
+		 * HTTP(S) プロキシ設定（省略・host 空欄なら直接接続）。
+		 */
+		private ProxyConfig proxy;
 	}
 
 	/**
@@ -263,6 +309,12 @@ public class SyncConfigProperties {
 		 * 未設定の場合は「サマリ」。
 		 */
 		private String tracker;
+
+		/**
+		 * 仮想親チケットを作成するときのステータス（名前またはID。名前は statusMap → Redmine のステータス名で解決）。
+		 * 未設定の場合はステータスを送らない（Redmine の既定）。既存の仮想親を更新するときは送りません。
+		 */
+		private String status;
 	}
 
 	/**
@@ -423,6 +475,12 @@ public class SyncConfigProperties {
 		 * 論理削除時に設定するステータスID（未設定の場合は変更しない）。
 		 */
 		private Integer statusId;
+
+		/**
+		 * true なら、作成者が API キーのユーザーでないチケット（Redmine の画面で手動作成したもの）は
+		 * Excel になくても論理削除しない（未設定・false は従来どおり論理削除する）。
+		 */
+		private Boolean keepManualIssues;
 	}
 
 	/**
