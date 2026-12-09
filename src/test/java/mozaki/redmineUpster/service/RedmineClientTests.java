@@ -170,4 +170,22 @@ class RedmineClientTests {
 		assertThat(client.listProjects()).containsKey(3L);
 		server.verify();
 	}
+
+	@Test
+	@DisplayName("API キーのユーザーのIDを /users/current.json から取得する（応答にIDがなければ例外）")
+	void getCurrentUserId() {
+		RestTemplate restTemplate = new RestTemplate();
+		MockRestServiceServer server = MockRestServiceServer.bindTo(restTemplate).build();
+		server.expect(requestTo("http://redmine.local/users/current.json")).andExpect(method(HttpMethod.GET))
+				.andExpect(header("X-Redmine-API-Key", "key"))
+				.andRespond(withSuccess("{\"user\":{\"id\":3,\"login\":\"tool\"}}", MediaType.APPLICATION_JSON));
+		server.expect(requestTo("http://redmine.local/users/current.json"))
+				.andRespond(withSuccess("{}", MediaType.APPLICATION_JSON));
+
+		RedmineClient client = new RedmineClient("http://redmine.local", "key", "proj", restTemplate);
+		assertThat(client.getCurrentUserId()).isEqualTo(3L);
+		org.assertj.core.api.Assertions.assertThatThrownBy(client::getCurrentUserId)
+				.isInstanceOf(IllegalStateException.class);
+		server.verify();
+	}
 }

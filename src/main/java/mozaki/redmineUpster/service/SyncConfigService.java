@@ -715,6 +715,17 @@ public class SyncConfigService {
 				}
 			}
 		}
+		Object keepManual = map.get("keepManualIssues");
+		if (keepManual != null) {
+			String rawValue = expandEnvVars(String.valueOf(keepManual)).trim();
+			if ("true".equalsIgnoreCase(rawValue)) {
+				config.setKeepManualIssues(Boolean.TRUE);
+			} else if ("false".equalsIgnoreCase(rawValue)) {
+				config.setKeepManualIssues(Boolean.FALSE);
+			} else if (!rawValue.isEmpty()) {
+				throw new IllegalArgumentException("deletion.keepManualIssues must be true or false: " + rawValue);
+			}
+		}
 		return config;
 	}
 

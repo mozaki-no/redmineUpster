@@ -1321,10 +1321,19 @@ public class SyncRunner {
             }
         }
         List<Long> candidates = DiffCalculator.findLogicalDeleteCandidates(keep, issues, deleteStatusId, scope);
+        boolean keepManual = isKeepManualIssues(syncConfig);
         logger.info("LOGICAL_DELETE candidates: " + candidates.size()
                 + "（同期したファイル" + (listedFiles.isEmpty() ? "" : "・sync.files のファイル")
                 + "のどれにもない" + (scope != null ? "ルートチケット配下" : "プロジェクト内")
-                + "のチケット。Redmineで手動作成したチケットも含みます）");
+                + (keepManual ? "のチケット。sync.deletion.keepManualIssues: true のため、作成者が API キーのユーザーでない"
+                        + "チケット（Redmineで手動作成したもの）は除外します）"
+                        : "のチケット。Redmineで手動作成したチケットも含みます）"));
+        if (keepManual && !candidates.isEmpty()) {
+            candidates = excludeManualIssues(candidates, issues, client, logger);
+            if (candidates == null) {
+                return;
+            }
+        }
         SyncResult deleted = syncExecutor.executeLogicalDelete(candidates, issues, projectConfig, client, dryRun,
                 logger);
         if (deleteStatusId != null) {
@@ -1338,6 +1347,56 @@ public class SyncRunner {
         state.success += deleted.successCount();
         state.ticketErrors += deleted.errorCount();
         state.errors.addAll(deleted.errors());
+    }
+
+    private static boolean isKeepManualIssues(SyncConfig syncConfig) {
+        return syncConfig != null && syncConfig.getDeletion() != null
+                && Boolean.TRUE.equals(syncConfig.getDeletion().getKeepManualIssues());
+    }
+
+    /**
+     * 論理削除の候補から、作成者が API キーのユーザーでないチケット（Redmineで手動作成したもの）を除きます。
+     * <p>
+     * 作成者の情報がないチケットは手動作成として扱います（論理削除しない）。
+     * API キーのユーザーを取得できない場合は、安全のため論理削除を行いません（null を返す）。
+     * </p>
+     *
+     * @return 残った候補（API キーのユーザーが作成したもの）。論理削除を行わない場合は null
+     */
+    static List<Long> excludeManualIssues(List<Long> candidates, Map<Long, Map<String, Object>> issues,
+            RedmineClient client, FileLogger logger) {
+        Long currentUserId;
+        try {
+            currentUserId = client.getCurrentUserId();
+            if (currentUserId == null) {
+                throw new IllegalStateException("ユーザーIDがありません");
+            }
+        } catch (RuntimeException ex) {
+            logger.warn("API キーのユーザーを取得できないため（/users/current.json）、安全のため論理削除は行いません: "
+                    + ex.getMessage());
+            return null;
+        }
+        List<Long> remaining = new ArrayList<>();
+        int excluded = 0;
+        for (Long issueId : candidates) {
+            Map<String, Object> issue = issues == null ? null : issues.get(issueId);
+            Long authorId = IssueComparator.nestedId(issue, "author");
+            if (authorId != null && authorId.longValue() == currentUserId.longValue()) {
+                remaining.add(issueId);
+                continue;
+            }
+            excluded++;
+            Object subject = issue == null ? null : issue.get("subject");
+            Object authorName = issue != null && issue.get("author") instanceof Map<?, ?> author
+                    ? author.get("name") : null;
+            logger.info("論理削除の対象外（Redmineで手動作成）: #" + issueId + (subject != null ? " " + subject : "")
+                    + "（作成者: " + (authorName != null ? authorName
+                            : authorId != null ? "#" + authorId : "不明") + "）");
+        }
+        if (excluded > 0) {
+            logger.info("論理削除の対象外（Redmineで手動作成）: " + excluded + "件（論理削除の候補: " + remaining.size() + "件）");
+        }
+        return remaining;
     }
 
     private static boolean isAutoCloseEnabled(SyncConfig syncConfig) {
