@@ -9,14 +9,19 @@ import static org.springframework.test.web.client.response.MockRestResponseCreat
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.is;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Map;
 
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.client.MockRestServiceServer;
 import org.springframework.web.client.RestTemplate;
+
+import mozaki.redmineUpster.cli.FileLogger;
 
 class RedmineClientTests {
 
@@ -187,5 +192,62 @@ class RedmineClientTests {
 		org.assertj.core.api.Assertions.assertThatThrownBy(client::getCurrentUserId)
 				.isInstanceOf(IllegalStateException.class);
 		server.verify();
+	}
+	private static String issuesJson(long[][] idAndParent, int total) {
+		StringBuilder sb = new StringBuilder("{\"issues\":[");
+		for (int i = 0; i < idAndParent.length; i++) {
+			if (i > 0) {
+				sb.append(',');
+			}
+			sb.append("{\"id\":").append(idAndParent[i][0]).append(",\"subject\":\"S").append(idAndParent[i][0])
+					.append('"');
+			if (idAndParent[i][1] > 0) {
+				sb.append(",\"parent\":{\"id\":").append(idAndParent[i][1]).append('}');
+			}
+			sb.append('}');
+		}
+		sb.append("],\"total_count\":").append(total).append('}');
+		return sb.toString();
+	}
+
+	@Test
+	@DisplayName("ルートの配下は parent_id=~ID で取得する（クローズ済みを含み、サブプロジェクトは除く）")
+	void listIssueDescendants_usesParentFilter() {
+		RestTemplate restTemplate = new RestTemplate();
+		MockRestServiceServer server = MockRestServiceServer.bindTo(restTemplate).build();
+		server.expect(requestTo("http://redmine.local/issues.json?project_id=proj&subproject_id=!*&status_id=*"
+				+ "&parent_id=~10&limit=100&offset=0"))
+				.andExpect(method(HttpMethod.GET))
+				.andRespond(withSuccess(issuesJson(new long[][] { { 11, 10 }, { 12, 11 }, { 13, 12 } }, 3),
+						MediaType.APPLICATION_JSON));
+
+		RedmineClient client = new RedmineClient("http://redmine.local", "key", "proj", restTemplate);
+		Map<Long, Map<String, Object>> issues = client.listIssueDescendants(10L);
+
+		server.verify();
+		assertThat(issues.keySet()).containsExactly(11L, 12L, 13L);
+	}
+
+	@Test
+	@DisplayName("parent_id のフィルタが効かず子孫以外も返った場合は、警告して子孫だけに絞り込む")
+	void listIssueDescendants_filterIgnored_filtersLocally(@TempDir Path logDir) throws Exception {
+		RestTemplate restTemplate = new RestTemplate();
+		MockRestServiceServer server = MockRestServiceServer.bindTo(restTemplate).build();
+		// プロジェクト全体が返る（#10 自身・ルートの外の #1, #2・循環 #30/#31 を含む）
+		server.expect(requestTo("http://redmine.local/issues.json?project_id=proj&subproject_id=!*&status_id=*"
+				+ "&parent_id=~10&limit=100&offset=0"))
+				.andRespond(withSuccess(issuesJson(new long[][] { { 1, 0 }, { 10, 1 }, { 11, 10 }, { 2, 1 },
+						{ 12, 11 }, { 30, 31 }, { 31, 30 } }, 7), MediaType.APPLICATION_JSON));
+
+		RedmineClient client = new RedmineClient("http://redmine.local", "key", "proj", restTemplate);
+		FileLogger logger = new FileLogger(logDir.toString());
+		client.setLogger(logger);
+		Map<Long, Map<String, Object>> issues = client.listIssueDescendants(10L);
+		logger.close();
+
+		server.verify();
+		assertThat(issues.keySet()).containsExactly(11L, 12L);
+		assertThat(Files.readString(logger.getLogFile())).contains("[WARN]")
+				.contains("#10 の子孫でないチケットが 5件含まれていました");
 	}
 }

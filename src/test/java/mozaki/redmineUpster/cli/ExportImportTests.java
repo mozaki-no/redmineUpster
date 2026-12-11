@@ -447,13 +447,16 @@ class ExportImportTests {
 		Map<Long, Map<String, Object>> issues = rootIssues();
 		issues.remove(10L); // ルートは親プロジェクトのチケット
 		RedmineClient client = Mockito.mock(RedmineClient.class);
-		when(client.listProjectIssues()).thenReturn(issues);
+		RedmineStubs.stubIssueTree(client, () -> issues);
 		when(client.getIssue(10L)).thenReturn(issue(10, "ルート", null, "サマリ"));
 		Path xlsx = tempDir.resolve("out.xlsx");
 		int exit = exportRunner(client).run(exportConfig().toString(), null, xlsx.toString(),
 				tempDir.resolve("logs").toString(), false, Set.of(SyncTarget.TICKETS), 10L);
 		assertThat(exit).isEqualTo(0);
 		Mockito.verify(client).getIssue(10L);
+		// ルートの配下だけを取得し、プロジェクト全体は取得しない
+		Mockito.verify(client).listIssueDescendants(10L);
+		Mockito.verify(client, Mockito.never()).listProjectIssues();
 		List<List<String>> rows = sheetRows(xlsx, "チケット");
 		int id = rows.get(0).indexOf("チケットID");
 		assertThat(rows.subList(1, rows.size())).extracting(r -> r.get(id)).containsExactly("11", "12", "13");
@@ -477,7 +480,8 @@ class ExportImportTests {
 	@DisplayName("--export: 出力先が sync.files にあればその rootIssueId を使い、配下がなければ警告して見出しだけ出力")
 	void exportRunner_rootFromSyncFiles() throws Exception {
 		RedmineClient client = Mockito.mock(RedmineClient.class);
-		when(client.listProjectIssues()).thenReturn(rootIssues());
+		Map<Long, Map<String, Object>> all = rootIssues();
+		RedmineStubs.stubIssueTree(client, () -> all);
 		Path config = exportConfig("{ path: wbs-a.xlsx, rootIssueId: 10 }", "{ path: wbs-b.xlsx, rootIssueId: 13 }");
 		Path a = tempDir.resolve("wbs-a.xlsx");
 		assertThat(exportRunner(client).run(config.toString(), null, a.toString(),
@@ -500,7 +504,7 @@ class ExportImportTests {
 		assertThat(rows).hasSize(1);
 		assertThat(rows.get(0)).contains("チケットID", "大分類");
 		assertThat(logText()).contains("ルートチケット #13 の配下にプロジェクトのチケットがありません");
-		Mockito.verify(client, Mockito.never()).getIssue(Mockito.any());
+		Mockito.verify(client, Mockito.never()).listProjectIssues();
 	}
 
 	@Test
