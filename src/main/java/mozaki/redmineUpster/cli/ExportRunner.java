@@ -112,11 +112,24 @@ public class ExportRunner {
             if (selected.contains(SyncTarget.TICKETS)) {
                 rootIssueId = cliRootIssueId != null ? cliRootIssueId
                         : SyncRunner.configuredRootIssueId(projectConfig, filePath);
-                logger.info("Fetching issues of project " + client.getProjectId() + "...");
-                issues = client.listProjectIssues();
-                logger.info("Fetched " + issues.size() + " issues (closed included, subprojects excluded)");
-                if (rootIssueId != null && !checkRootIssue(rootIssueId, issues, client, logger)) {
-                    return 1;
+                if (rootIssueId == null) {
+                    logger.info("Fetching issues of project " + client.getProjectId() + "...");
+                    issues = client.listProjectIssues();
+                    logger.info("Fetched " + issues.size() + " issues (closed included, subprojects excluded)");
+                } else {
+                    // ルートチケットの配下だけを取得する（プロジェクト全体は取得しない）
+                    if (!checkRootIssue(rootIssueId, client, logger)) {
+                        return 1;
+                    }
+                    logger.info("Fetching issues under root #" + rootIssueId + " of project " + client.getProjectId()
+                            + "...");
+                    issues = client.listIssueDescendants(rootIssueId);
+                    logger.info("Fetched " + issues.size() + " issues under root #" + rootIssueId
+                            + " (closed included, subprojects excluded)");
+                    if (issues.isEmpty()) {
+                        logger.warn("ルートチケット #" + rootIssueId
+                                + " の配下にプロジェクトのチケットがありません（チケットのシートは見出しだけです）");
+                    }
                 }
             }
             // ユーザー・グループは担当の表示（ログインID・グループ名）にも使うので、チケットだけの出力でも取得を試みる
@@ -176,26 +189,20 @@ public class ExportRunner {
     }
 
     /**
-     * ルートチケットを確認します。プロジェクトのチケットになければ個別に取得します（別プロジェクトのチケットでもよい）。
-     * 配下のチケットがない場合は警告します（見出しだけのチケットのシートを出力）。
+     * ルートチケットを個別に取得して確認します（別プロジェクトのチケットでもよい）。
      *
      * @return ルートチケットがあれば true
      */
-    private static boolean checkRootIssue(Long rootIssueId, Map<Long, Map<String, Object>> issues,
-            RedmineClient client, FileLogger logger) {
-        Map<String, Object> root = issues.get(rootIssueId);
-        if (root == null) {
-            root = client.getIssue(rootIssueId);
-            if (root == null || root.isEmpty()) {
-                logger.error("ルートチケット #" + rootIssueId + " が見つかりません");
-                return false;
-            }
+    private static boolean checkRootIssue(Long rootIssueId, RedmineClient client, FileLogger logger) {
+        Map<String, Object> root = client.getIssue(rootIssueId);
+        if (root == null || root.isEmpty()) {
+            logger.error("ルートチケット #" + rootIssueId + " が見つかりません");
+            return false;
+        }
+        if (Boolean.FALSE.equals(SyncRunner.sameProject(root, client))) {
             logger.info("ルートチケット #" + rootIssueId + " は出力するプロジェクト外のチケットです");
         }
         logger.info("ルートチケット #" + rootIssueId + " 「" + root.get("subject") + "」の配下を出力します（ルート自身は出力しません）");
-        if (WorkbookExporter.descendants(issues, rootIssueId).isEmpty()) {
-            logger.warn("ルートチケット #" + rootIssueId + " の配下にプロジェクトのチケットがありません（チケットのシートは見出しだけです）");
-        }
         return true;
     }
 

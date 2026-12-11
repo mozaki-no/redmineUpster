@@ -40,6 +40,16 @@ codexスキルを有効に使用し、Claudeのトークン消費をなるべく
 - 2026-12-07: 手動作成したチケットを論理削除しない設定を追加（既定は無効）。`sync.deletion.keepManualIssues: true`（true/false、文字列も可。それ以外はエラー）なら、論理削除の候補のうち作成者（`/issues.json` の `author`）が API キーのユーザー（`RedmineClient.getCurrentUserId` = `GET /users/current.json`。オプションが有効で候補がある場合だけ1回）でないものを除外し、info ログ `論理削除の対象外（Redmineで手動作成）: #123 件名（作成者: 名前）` と件数を出す（dry-run も同じ）。作成者の情報がないチケットは手動作成扱い、/users/current.json の取得に失敗したら警告して論理削除しない。プロジェクト全体・ルート配下・複数ファイルのどれでも有効、自動完了は影響なし。設定画面「削除」の項目・SettingsDocument のキー順、サンプル・配布版設定・README・USER_GUIDE（同じアカウントで手動作成したもの／手動作成のIDを Excel に書いて後で消したものは区別できない注意、専用アカウント・dry-run 推奨）。テスト `KeepManualIssuesTests`・`RedmineClientTests` 追加で `mvn -B test` 244件成功。
 - 未実施: Windows ジョブの実行（GitHub Actions 上でのみ確認可能）、Windows 実機での exe・bat の動作確認、実Redmineでの確認。
 
+## 実行計画（ルート配下だけ取得）
+背景: 1つのプロジェクトに sync.files 23件・約2万チケット。ファイルごと・ルート確認・論理削除・親チケットの自動完了のたびにプロジェクト全体（100件/ページ）を取得しており、約25回の全件取得で非常に遅い。ルートチケットがあればその配下だけを取得する。
+1. `RedmineClient.listIssueDescendants(rootId)`: `listProjectIssues` と同じページングに `parent_id=~<rootId>`（子孫すべて、ルート自身は含まない）。応答に子孫でないチケットがあれば（古い Redmine がフィルタを無視など）警告して、返ったチケットの親子から子孫だけに絞り込む（`descendantsOf`）。
+2. `SyncRunner.fetchIssues`: チケットを同期するすべてのファイルにルートがあれば、重複しないルートごとに1回ずつ配下を取得して合わせる（`issueScopeRoots`）。1つでもルートがなければ従来どおり `listProjectIssues`。ファイルごとの同期はそのファイルのルートの配下だけ（ルートなしはプロジェクト全体）。ルートの確認は `getIssue` で個別に。論理削除・自動完了も同じ範囲。dry-run は範囲ごとに1回だけ取得し、ファイルごとの取得結果を合わせて論理削除・自動完了の予定に使う。
+3. ルートの配下にない行のチケット（ルートの下へ移すもの）は個別に取得し、同じプロジェクト（`getProjectNumericId` と比較）なら一覧に加えて通常どおり更新（別プロジェクト・存在しないものは従来どおり行のエラー）。「CF:名前」列の定義が配下のチケットにない（新しいWBSなど）場合だけ、プロジェクト全体を1回取得して定義を持つチケットを加える。
+4. `--export` もルートがあれば `getIssue`（確認）＋ 配下だけ取得。
+
+### 進捗
+- 2026-12-11: 実装・テスト（`RootIssueTests` に全ファイルにルート→全件取得なし・同じ結果（作成/変更なし/論理削除/自動完了）、dry-run の複数ルート、ルートなし→全件、混在→論理削除は全件、ルート外の同じPJの行は更新・別PJはエラー、CF定義の補完。`RedmineClientTests` に parent_id=~ の URL とフィルタ無視時の警告・絞り込み。テスト用 `RedmineStubs`）。`mvn -B test` 307件成功。2ファイル・2ルート・自動完了ありの例で、全件取得5回 → 配下の取得6回（ルートごと×同期/論理削除/自動完了）＋ルートの個別取得2回。未実施: 実 Redmine（parent_id=~ の対応）での確認。
+
 ## 実行計画（プロキシ対応）
 背景: Windows 配布版（Java同梱 exe）が社内の HTTPS の Redmine に、Basic 認証が必要な社内プロキシ経由で接続できない（直接接続でタイムアウト、-Dhttps.proxyHost では 407）。
 1. 設定: `redmine.proxy`（host・port（既定 8080）・user・password・noProxyHosts（リストまたは `|`/カンマ区切り、`*` 可））。`${ENV}` 展開。host 空欄なら従来どおり（JVM の -Dhttps.proxyHost などに従う）。既定の RedmineProperties にも `redmine.proxy.*`。

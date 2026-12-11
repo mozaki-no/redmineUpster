@@ -506,8 +506,15 @@ public class SyncRunner {
         private final List<String> errors = new ArrayList<>();
         /** 論理削除しないチケット（同期したファイルの行・対応付けた仮想親・今回作成したチケット） */
         private final Set<Long> keepIssueIds = new HashSet<>();
-        /** 最後に取得したプロジェクトのチケット（dry-run の論理削除候補に使用） */
+        /**
+         * 取得したチケット（dry-run の論理削除候補・親チケットの自動完了に使用）。
+         * dry-run ではファイルごとに取得したチケットを合わせたもの（ルートチケットごとに取得した場合は、すべてのルートの配下）
+         */
         private Map<Long, Map<String, Object>> lastIssues = Map.of();
+        /** dry-run で取得したチケット（ルートチケットID → 配下のチケット。プロジェクト全体は {@link #FULL_PROJECT}） */
+        private final Map<Long, Map<Long, Map<String, Object>>> dryRunFetched = new HashMap<>();
+        /** カスタムフィールドの定義を補うために取得したチケット（ルート配下にないカスタムフィールド用。未取得は null） */
+        private Map<Long, Map<String, Object>> customFieldCarriers;
         /** 検証で取得したルートチケット（同期先プロジェクト外のものを含む。チケットID → チケット情報） */
         private final Map<Long, Map<String, Object>> rootIssues = new HashMap<>();
         private boolean ticketsSynced;
@@ -590,8 +597,7 @@ public class SyncRunner {
     /**
      * ルートチケットを検証します（Redmineには読み取りのみ）。
      * <p>
-     * ルートチケットは同期先プロジェクトのチケットから探し、なければ個別に取得します
-     * （親プロジェクトなど別プロジェクトのチケットも指定できます）。
+     * ルートチケットは個別に取得します（親プロジェクトなど別プロジェクトのチケットも指定できます）。
      * 存在しない・論理削除ステータスのルートチケットはエラーです。
      * </p>
      *
@@ -609,19 +615,15 @@ public class SyncRunner {
         if (roots.isEmpty()) {
             return errors;
         }
-        logger.info("Fetching issues of project " + client.getProjectId() + " from Redmine (root issue check)...");
-        Map<Long, Map<String, Object>> projectIssues = client.listProjectIssues();
+        logger.info("Fetching root issues " + roots.stream().map(id -> "#" + id).toList() + " from Redmine...");
         for (Long root : roots) {
-            Map<String, Object> issue = projectIssues.get(root);
-            if (issue == null) {
-                issue = client.getIssue(root);
-                if (issue != null && issue.isEmpty()) {
-                    issue = null;
-                }
-                if (issue != null) {
-                    logger.info("ルートチケット #" + root + " は同期先プロジェクト外のチケットです（"
-                            + projectName(issue) + "）");
-                }
+            Map<String, Object> issue = client.getIssue(root);
+            if (issue != null && issue.isEmpty()) {
+                issue = null;
+            }
+            if (issue != null && Boolean.FALSE.equals(sameProject(issue, client))) {
+                logger.info("ルートチケット #" + root + " は同期先プロジェクト外のチケットです（"
+                        + projectName(issue) + "）");
             }
             if (issue == null) {
                 errors.add("ルートチケット #" + root + " が見つかりません");
@@ -637,6 +639,159 @@ public class SyncRunner {
             logger.info("ルートチケット #" + root + " 「" + issue.get("subject") + "」を確認しました");
         }
         return errors;
+    }
+
+    /** dry-run で取得したプロジェクト全体のチケットのキー */
+    private static final long FULL_PROJECT = -1L;
+
+    /**
+     * 今回の実行で取得するチケットの範囲を返します。
+     *
+     * @return チケットを同期するすべてのファイルにルートチケットがあればそのルートチケット（重複なし）。
+     *         ルートチケットのないファイルが1つでもある（またはチケットを同期しない）場合は null（プロジェクト全体）
+     */
+    static Set<Long> issueScopeRoots(List<FileJob> jobs) {
+        List<FileJob> ticketJobs = jobs.stream().filter(job -> job.doTickets).toList();
+        if (ticketJobs.isEmpty() || ticketJobs.stream().anyMatch(job -> job.rootIssueId == null)) {
+            return null;
+        }
+        Set<Long> roots = new LinkedHashSet<>();
+        ticketJobs.forEach(job -> roots.add(job.rootIssueId));
+        return roots;
+    }
+
+    /**
+     * 同期先プロジェクトのチケットを取得します（クローズ済みを含む、サブプロジェクトは含まない）。
+     * <p>
+     * ルートチケットを指定した場合は、ルートチケットごとに1回だけその配下（子孫。ルート自身は含まない）を取得して
+     * 合わせます。null ならプロジェクト全体を取得します。dry-run では Redmine を変更しないため、
+     * 同じ範囲は2回目以降は取得済みの一覧を使います。
+     * </p>
+     *
+     * @param roots ルートチケット（null ならプロジェクト全体）
+     * @param purpose ログに出す目的（null なら出さない）
+     * @return チケットID → チケット情報（呼び出し側で変更してよい新しい Map）
+     */
+    private Map<Long, Map<String, Object>> fetchIssues(Set<Long> roots, RedmineClient client, String purpose,
+            RunState state, FileLogger logger) {
+        String suffix = purpose == null ? "..." : " (" + purpose + ")...";
+        if (roots == null) {
+            logger.info("Fetching issues of project " + client.getProjectId() + " from Redmine" + suffix);
+            Map<Long, Map<String, Object>> issues = state.dryRun
+                    ? state.dryRunFetched.computeIfAbsent(FULL_PROJECT, key -> client.listProjectIssues())
+                    : client.listProjectIssues();
+            logger.info("Fetched " + issues.size() + " issues (closed included, subprojects excluded)");
+            return new LinkedHashMap<>(issues);
+        }
+        List<String> labels = roots.stream().map(id -> "#" + id).toList();
+        logger.info("Fetching issues under root " + String.join(", ", labels) + " of project " + client.getProjectId()
+                + " from Redmine" + suffix);
+        Map<Long, Map<String, Object>> issues = new LinkedHashMap<>();
+        for (Long root : roots) {
+            if (issues.containsKey(root)) {
+                continue; // 別のルートチケットの配下にあるルートチケット（配下も取得済み）
+            }
+            issues.putAll(state.dryRun
+                    ? state.dryRunFetched.computeIfAbsent(root, client::listIssueDescendants)
+                    : client.listIssueDescendants(root));
+        }
+        logger.info("Fetched " + issues.size() + " issues under root " + String.join(", ", labels)
+                + " (closed included, subprojects excluded)");
+        return issues;
+    }
+
+    /**
+     * ルートチケットの配下だけを取得した場合に、行のチケットIDのうち配下にないもの（ルートの配下へ移すチケットなど）を
+     * 個別に取得し、同期先プロジェクトのチケットなら一覧に加えます（加えたチケットは通常どおり更新します）。
+     * 存在しない・別プロジェクトのチケットは加えません（同期で行のエラーになります）。
+     */
+    private static void addIssuesOutsideRoot(List<DiffItem> items, Map<Long, Map<String, Object>> issues,
+            RedmineClient client, FileLogger logger) {
+        int added = 0;
+        for (DiffItem item : items) {
+            Long id = item.issueId();
+            if (id == null || item.virtual() || issues.containsKey(id)) {
+                continue;
+            }
+            Map<String, Object> issue;
+            try {
+                issue = client.getIssue(id);
+            } catch (RuntimeException e) {
+                logger.debug("チケット #" + id + " を取得できません: " + e.getMessage());
+                continue;
+            }
+            if (issue != null && !issue.isEmpty() && Boolean.TRUE.equals(sameProject(issue, client))) {
+                issues.put(id, issue);
+                added++;
+            }
+        }
+        if (added > 0) {
+            logger.info("ルートチケットの配下にない行のチケット " + added + "件を個別に取得しました（同期先プロジェクトのチケット）");
+        }
+    }
+
+    /**
+     * ルートチケットの配下だけを取得した場合に、「CF:名前」列のカスタムフィールドの定義が配下のチケットから
+     * 見つからなければ（新しいWBSなど）、プロジェクト全体を1回だけ取得して、定義を持つチケットを一覧に加えます
+     * （カスタムフィールドの名前 → ID の解決に使う。加えるのは同期先プロジェクトの実在のチケット）。
+     */
+    private static void addCustomFieldCarriers(List<DiffItem> items, Map<Long, Map<String, Object>> issues,
+            RedmineClient client, RunState state, FileLogger logger) {
+        Set<String> names = new LinkedHashSet<>();
+        for (DiffItem item : items) {
+            if (item.payload() != null && item.payload().get("cfColumns") instanceof Map<?, ?> cells) {
+                cells.keySet().forEach(name -> names.add(String.valueOf(name)));
+            }
+        }
+        if (names.isEmpty()) {
+            return;
+        }
+        Map<String, CustomFieldColumns.Definition> known = CustomFieldColumns.definitions(issues.values());
+        if (names.stream().allMatch(name -> CustomFieldColumns.find(known, name) != null)) {
+            return;
+        }
+        if (state.customFieldCarriers == null) {
+            logger.info("カスタムフィールドの定義がルートチケットの配下のチケットにないため、プロジェクト " + client.getProjectId()
+                    + " のチケットを取得します（この実行で1回だけ）...");
+            Map<Long, Map<String, Object>> all = client.listProjectIssues();
+            // 定義（カスタムフィールドID）ごとに、それを持つチケットを1件ずつ残す
+            Map<Long, Map<String, Object>> carriers = new LinkedHashMap<>();
+            Set<Long> seenFields = new HashSet<>();
+            for (Map.Entry<Long, Map<String, Object>> entry : all.entrySet()) {
+                if (entry.getValue().get("custom_fields") instanceof List<?> fields) {
+                    for (Object field : fields) {
+                        if (field instanceof Map<?, ?> map && map.get("id") instanceof Number id
+                                && seenFields.add(id.longValue())) {
+                            carriers.put(entry.getKey(), entry.getValue());
+                        }
+                    }
+                }
+            }
+            state.customFieldCarriers = carriers;
+        }
+        state.customFieldCarriers.forEach(issues::putIfAbsent);
+    }
+
+    /**
+     * チケットが同期先プロジェクトのチケットかどうかを返します。
+     *
+     * @return 同じなら true、違えば false、判定できなければ null
+     */
+    static Boolean sameProject(Map<String, Object> issue, RedmineClient client) {
+        Long issueProject = IssueComparator.nestedId(issue, "project");
+        if (issueProject == null) {
+            return null;
+        }
+        Long projectId;
+        try {
+            projectId = client.getProjectNumericId();
+        } catch (RuntimeException e) {
+            return null;
+        }
+        if (projectId == null) {
+            return null;
+        }
+        return issueProject.longValue() == projectId.longValue();
     }
 
     private static String projectName(Map<String, Object> issue) {
@@ -964,12 +1119,22 @@ public class SyncRunner {
             logger.info("  CREATE: " + createCount);
             logger.info("  UPDATE: " + updateCount);
 
-            // 同期先プロジェクトのチケットを全件取得（DBの代わりにRedmineの現在の状態を正とする。
+            // 同期先プロジェクトのチケットを取得（DBの代わりにRedmineの現在の状態を正とする。
+            // ルートチケットがあればその配下だけ、なければプロジェクト全体。
             // 複数ファイルの場合はファイルごとに取得し直し、前のファイルで作成したチケットも見えるようにする）
-            logger.info("Fetching issues of project " + client.getProjectId() + " from Redmine...");
-            Map<Long, Map<String, Object>> projectIssues = client.listProjectIssues();
-            logger.info("Fetched " + projectIssues.size() + " issues (closed included, subprojects excluded)");
-            state.lastIssues = projectIssues;
+            Map<Long, Map<String, Object>> projectIssues = fetchIssues(
+                    job.rootIssueId == null ? null : Set.of(job.rootIssueId), client, null, state, logger);
+            if (dryRun) {
+                Map<Long, Map<String, Object>> merged = new LinkedHashMap<>(state.lastIssues);
+                merged.putAll(projectIssues);
+                state.lastIssues = merged;
+            } else {
+                state.lastIssues = projectIssues;
+            }
+            if (job.rootIssueId != null) {
+                addIssuesOutsideRoot(items, projectIssues, client, logger);
+                addCustomFieldCarriers(items, projectIssues, client, state, logger);
+            }
 
             if (job.rootIssueId != null) {
                 Map<String, Object> root = projectIssues.containsKey(job.rootIssueId)
@@ -1259,11 +1424,11 @@ public class SyncRunner {
         }
         SyncConfig syncConfig = projectConfig.getSync();
         Integer deleteStatusId = deleteStatusId(syncConfig);
-        // 作成したチケットも含めて判定するため、取得し直す（dry-run では何も作成していないので最後に取得した一覧）
+        // 作成したチケットも含めて判定するため、取得し直す（dry-run では何も作成していないので取得済みの一覧）。
+        // 今回同期したすべてのファイルにルートチケットがあれば、範囲はルートの配下なので、その配下だけを取得する
         Map<Long, Map<String, Object>> issues = state.lastIssues;
         if (!dryRun) {
-            logger.info("Fetching issues of project " + client.getProjectId() + " from Redmine (logical delete)...");
-            issues = client.listProjectIssues();
+            issues = fetchIssues(issueScopeRoots(jobs), client, "logical delete", state, logger);
         }
         Set<Long> keep = new HashSet<>(state.keepIssueIds);
         Map<Path, Long> configuredRoots = configuredRootIssueIds(projectConfig);
@@ -1483,7 +1648,10 @@ public class SyncRunner {
             return null;
         }
 
-        Map<Long, Map<String, Object>> issues = dryRun ? state.lastIssues : client.listProjectIssues();
+        // 子チケットは同期したチケット（すべてルートの配下）の子なので、すべてのファイルにルートチケットがあれば
+        // ルートの配下だけを取得すれば足りる（ルートとその祖先は完了にしない）
+        Map<Long, Map<String, Object>> issues = dryRun ? state.lastIssues
+                : fetchIssues(issueScopeRoots(jobs), client, "auto-close parents", state, logger);
         Map<Long, ParentAutoCloser.Node> nodes = ParentAutoCloser.nodes(issues);
         if (dryRun) {
             // 今回の作成・更新・論理削除の予定を反映する（作成予定のチケットは負の仮ID）

@@ -79,6 +79,7 @@ class AutoCloseParentsTests {
 			redmine.forEach((id, issue) -> copy.put(id, new HashMap<>(issue)));
 			return copy;
 		});
+		RedmineStubs.stubIssueTree(client, () -> redmine);
 		when(client.createIssue(anyMap())).thenAnswer(invocation -> {
 			Map<String, Object> payload = invocation.getArgument(0);
 			long id = nextId.getAndIncrement();
