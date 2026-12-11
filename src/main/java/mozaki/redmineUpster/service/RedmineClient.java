@@ -2,6 +2,8 @@ package mozaki.redmineUpster.service;
 
 import java.net.URI;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -154,18 +156,116 @@ public class RedmineClient {
 	 *
 	 * @return チケットID → チケット情報（取得順）
 	 */
-	@SuppressWarnings({ "rawtypes", "unchecked" })
 	public Map<Long, Map<String, Object>> listProjectIssues() {
+		Map<Long, Map<String, Object>> issues = listIssues(Map.of());
+		debugLog("Project issues fetched: " + issues.size());
+		return issues;
+	}
+
+	/**
+	 * 同期先プロジェクトのチケットのうち、指定したチケットの子孫（子・孫…）を全件取得します
+	 * （クローズ済みを含む、サブプロジェクトは含まない。指定したチケット自身は含まない）。
+	 * <p>
+	 * {@code GET /issues.json?project_id=...&subproject_id=!*&status_id=*&parent_id=~<rootId>&limit=100&offset=...}
+	 * をページングして取得します。古い Redmine などで parent_id のフィルタが効かず子孫以外のチケットが返った場合は、
+	 * 警告して、返ったチケットの親子関係から子孫だけに絞り込みます（結果はサーバーのフィルタに依存しない）。
+	 * </p>
+	 *
+	 * @param rootId 親（ルート）チケットのID
+	 * @return チケットID → チケット情報（取得順）
+	 */
+	public Map<Long, Map<String, Object>> listIssueDescendants(long rootId) {
+		Map<Long, Map<String, Object>> fetched = listIssues(Map.of("parent_id", "~" + rootId));
+		Map<Long, Map<String, Object>> descendants = descendantsOf(fetched, rootId);
+		if (descendants.size() != fetched.size()) {
+			String message = "parent_id=~" + rootId + " の取得結果に #" + rootId + " の子孫でないチケットが "
+					+ (fetched.size() - descendants.size()) + "件含まれていました（Redmine が parent_id のフィルタに"
+					+ "対応していない可能性があります）。取得結果から子孫だけに絞り込みます";
+			if (logger != null) {
+				logger.warn(message);
+			}
+		}
+		debugLog("Issues under #" + rootId + " fetched: " + descendants.size());
+		return descendants;
+	}
+
+	/**
+	 * チケットの一覧から、指定したチケットの子孫（親をたどると指定したチケットに着くもの）だけを返します（順序は保持）。
+	 *
+	 * @param issues チケットID → チケット情報
+	 * @param rootId 親（ルート）チケットのID
+	 * @return 子孫のチケット（指定したチケット自身は含まない）
+	 */
+	public static Map<Long, Map<String, Object>> descendantsOf(Map<Long, Map<String, Object>> issues, long rootId) {
+		Map<Long, Boolean> memo = new HashMap<>();
+		Map<Long, Map<String, Object>> result = new LinkedHashMap<>();
+		for (Map.Entry<Long, Map<String, Object>> entry : issues.entrySet()) {
+			if (entry.getKey() != rootId && isDescendant(entry.getKey(), issues, rootId, memo)) {
+				result.put(entry.getKey(), entry.getValue());
+			}
+		}
+		return result;
+	}
+
+	private static boolean isDescendant(Long id, Map<Long, Map<String, Object>> issues, long rootId,
+			Map<Long, Boolean> memo) {
+		List<Long> path = new ArrayList<>();
+		Set<Long> seen = new HashSet<>();
+		Long current = id;
+		boolean found = false;
+		while (true) {
+			Boolean known = memo.get(current);
+			if (known != null) {
+				found = known;
+				break;
+			}
+			if (!seen.add(current)) {
+				break; // 親子が循環している
+			}
+			path.add(current);
+			Long parent = parentId(issues.get(current));
+			if (parent == null) {
+				break;
+			}
+			if (parent == rootId) {
+				found = true;
+				break;
+			}
+			if (!issues.containsKey(parent)) {
+				break;
+			}
+			current = parent;
+		}
+		for (Long visited : path) {
+			memo.put(visited, found);
+		}
+		return found;
+	}
+
+	private static Long parentId(Map<String, Object> issue) {
+		if (issue != null && issue.get("parent") instanceof Map<?, ?> parent && parent.get(RESPONSE_ID_KEY) instanceof Number n) {
+			return n.longValue();
+		}
+		return null;
+	}
+
+	/**
+	 * 同期先プロジェクトのチケットを、条件を加えてページングで全件取得します（クローズ済みを含む、サブプロジェクトは含まない）。
+	 */
+	@SuppressWarnings({ "rawtypes", "unchecked" })
+	private Map<Long, Map<String, Object>> listIssues(Map<String, String> filters) {
 		if (projectId == null || projectId.isBlank()) {
 			throw new IllegalStateException("redmine.project-id is not configured");
 		}
 		Map<Long, Map<String, Object>> issues = new LinkedHashMap<>();
 		int offset = 0;
 		while (true) {
-			URI uri = UriComponentsBuilder.fromUriString(baseUrl + ISSUES_ENDPOINT)
+			UriComponentsBuilder builder = UriComponentsBuilder.fromUriString(baseUrl + ISSUES_ENDPOINT)
 					.queryParam("project_id", projectId)
 					.queryParam("subproject_id", "!*")
-					.queryParam("status_id", "*")
+					.queryParam("status_id", "*");
+			filters.forEach(builder::queryParam);
+			URI uri = builder
 					.queryParam("limit", PAGE_SIZE)
 					.queryParam("offset", offset)
 					.encode()
@@ -186,7 +286,6 @@ public class RedmineClient {
 				break;
 			}
 		}
-		debugLog("Project issues fetched: " + issues.size());
 		return issues;
 	}
 

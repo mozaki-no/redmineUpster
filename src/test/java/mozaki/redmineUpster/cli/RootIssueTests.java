@@ -6,6 +6,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -18,6 +19,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Stream;
 
@@ -41,6 +43,10 @@ class RootIssueTests {
 
 	private static final long DELETE_STATUS = 99L;
 	private static final long ROOT = 50L;
+	/** 同期先プロジェクトの数値ID */
+	private static final long PROJECT = 7L;
+	/** 終了ステータス */
+	private static final long DONE = 5L;
 
 	@TempDir
 	Path tempDir;
@@ -62,12 +68,21 @@ class RootIssueTests {
 		updated = new ArrayList<>();
 		client = Mockito.mock(RedmineClient.class);
 		when(client.getProjectId()).thenReturn("p");
+		when(client.getProjectNumericId()).thenReturn(PROJECT);
+		Map<String, Long> statuses = new LinkedHashMap<>();
+		statuses.put("新規", 1L);
+		statuses.put("進行中", 2L);
+		statuses.put("終了", DONE);
+		statuses.put("却下", DELETE_STATUS);
+		when(client.listIssueStatuses()).thenReturn(statuses);
+		when(client.listClosedIssueStatusIds()).thenReturn(Set.of(DONE, DELETE_STATUS));
 		when(client.getBaseUrl()).thenReturn("http://redmine.local");
 		when(client.listProjectIssues()).thenAnswer(invocation -> {
 			Map<Long, Map<String, Object>> copy = new LinkedHashMap<>();
 			redmine.forEach((id, issue) -> copy.put(id, new HashMap<>(issue)));
 			return copy;
 		});
+		RedmineStubs.stubIssueTree(client, () -> redmine);
 		when(client.createIssue(anyMap())).thenAnswer(invocation -> {
 			Map<String, Object> payload = invocation.getArgument(0);
 			long id = nextId.getAndIncrement();
@@ -85,6 +100,12 @@ class RootIssueTests {
 				redmine.get(id).put("status", Map.of("id", DELETE_STATUS));
 			} else {
 				updated.add(id);
+				if (status instanceof Number number) {
+					redmine.get(id).put("status", Map.of("id", number.longValue()));
+				}
+				if (payload.get("parent_issue_id") instanceof Number number) {
+					redmine.get(id).put("parent", Map.of("id", number.longValue()));
+				}
 			}
 			return null;
 		}).when(client).updateIssue(anyLong(), anyMap());
@@ -98,6 +119,7 @@ class RootIssueTests {
 		issue.put("subject", subject);
 		issue.put("tracker", Map.of("id", trackerId));
 		issue.put("status", Map.of("id", 1L));
+		issue.put("project", Map.of("id", PROJECT, "name", "p"));
 		if (parentId != null) {
 			issue.put("parent", Map.of("id", parentId));
 		}
@@ -116,6 +138,13 @@ class RootIssueTests {
 	 * @param files sync.files の要素（YAMLのまま。例: "{ path: a.csv, rootIssueId: 50 }"）
 	 */
 	private Path config(boolean virtualParents, String... files) throws IOException {
+		return config(virtualParents, List.of(), files);
+	}
+
+	/**
+	 * @param extra sync の下に追加する行（例: "      autoCloseParents: { enabled: true }"）
+	 */
+	private Path config(boolean virtualParents, List<String> extra, String... files) throws IOException {
 		List<String> lines = new ArrayList<>(List.of(
 				"projects:",
 				"  - name: t",
@@ -129,6 +158,7 @@ class RootIssueTests {
 		if (virtualParents) {
 			lines.add("      virtualParents: { enabled: true, tracker: サマリ }");
 		}
+		lines.addAll(extra);
 		if (files.length > 0) {
 			lines.add("      files:");
 			for (String file : files) {
@@ -390,5 +420,155 @@ class RootIssueTests {
 		verify(client, never()).updateIssue(anyLong(), anyMap());
 		assertThat(logText()).contains("ルートチケット #50 「ルート」 の配下に同期します")
 				.contains("parent=#50(ルートチケット)");
+	}
+	/** 2つのWBS（ルート #50・#60）と、ルートの外のチケットがある疑似Redmine */
+	private void twoRootsFixture() {
+		redmine.put(ROOT, issue(ROOT, "ルートA", 6, null));
+		redmine.put(60L, issue(60, "ルートB", 6, null));
+		redmine.put(1L, issue(1, "A", 6, ROOT));
+		redmine.put(2L, issue(2, "旧タスク", 2, 1L));
+		Map<String, Object> done = issue(7, "a-done", 2, 1L);
+		done.put("status", Map.of("id", DONE));
+		redmine.put(7L, done);
+		redmine.put(5L, issue(5, "B", 6, 60L));
+		redmine.put(6L, issue(6, "b-task", 2, 5L));
+		redmine.put(3L, issue(3, "手動作成（ルートの外）", 2, null));
+		redmine.put(4L, issue(4, "別のWBS", 6, null));
+		redmine.put(8L, issue(8, "別のWBSのタスク", 2, 4L));
+	}
+
+	@Test
+	@DisplayName("すべてのファイルにルートチケットがあれば、ルートの配下だけを取得し、プロジェクト全体は取得しない")
+	void scopedFetch_allFilesHaveRoots_noFullProjectFetch() throws IOException {
+		twoRootsFixture();
+		csv("a.csv", "1,サマリ,A,", "7,タスク,A,a-done", ",タスク,A,a-new");
+		csv("b.csv", "5,サマリ,B,", "6,タスク,B,b-task");
+		Path config = config(false, List.of("      autoCloseParents: { enabled: true, inProgress: false }"),
+				"{ path: a.csv, rootIssueId: " + ROOT + " }", "{ path: b.csv, rootIssueId: 60 }");
+
+		int exit = run(config, List.of(), false, null);
+
+		assertThat(exit).isEqualTo(0);
+		// 作成・変更なし・論理削除・親の自動完了は、プロジェクト全体を取得した場合と同じ
+		assertThat(redmine.get(100L).get("subject")).isEqualTo("a-new");
+		assertThat(redmine.get(100L).get("parent")).isEqualTo(Map.of("id", 1L));
+		assertThat(deleted).containsExactly(2L); // ルートの外（#3・#4・#8）は範囲外
+		assertThat(redmine.get(1L).get("status")).isEqualTo(Map.of("id", 1L)); // 子 #100 が未完了
+		assertThat(updated).isEmpty();
+		assertThat(Files.readString(tempDir.resolve("a.csv"))).contains("100,タスク,A,a-new");
+		// 取得: ルートは個別に、チケットはルートごとに（ファイルの同期・論理削除・自動完了で各1回）
+		verify(client, never()).listProjectIssues();
+		verify(client, times(3)).listIssueDescendants(ROOT);
+		verify(client, times(3)).listIssueDescendants(60L);
+		assertThat(logText()).contains("Fetched 6 issues under root #50, #60 (closed included, subprojects excluded)");
+	}
+
+	@Test
+	@DisplayName("ルートの配下だけを取得しても、子がすべて完了した親は自動で完了にする（ルートは完了にしない）")
+	void scopedFetch_autoClose() throws IOException {
+		twoRootsFixture();
+		csv("a.csv", "1,サマリ,A,", "7,タスク,A,a-done");
+		csv("b.csv", "5,サマリ,B,", "6,タスク,B,b-task");
+		Path config = config(false, List.of("      autoCloseParents: { enabled: true, inProgress: false }"),
+				"{ path: a.csv, rootIssueId: " + ROOT + " }", "{ path: b.csv, rootIssueId: 60 }");
+
+		assertThat(run(config, List.of(), false, null)).isEqualTo(0);
+
+		assertThat(deleted).containsExactly(2L);
+		assertThat(redmine.get(1L).get("status")).isEqualTo(Map.of("id", DONE));
+		assertThat(redmine.get(ROOT).get("status")).isEqualTo(Map.of("id", 1L));
+		verify(client, never()).listProjectIssues();
+	}
+
+	@Test
+	@DisplayName("dry-run で複数のルートがあっても、論理削除・自動完了の予定はすべてのルートの配下で判定する")
+	void scopedFetch_dryRun_unionOfRoots() throws IOException {
+		twoRootsFixture();
+		redmine.remove(2L);
+		csv("a.csv", "1,サマリ,A,", "7,タスク,A,a-done");
+		csv("b.csv", "5,サマリ,B,");
+		Path config = config(false, List.of("      autoCloseParents: { enabled: true, inProgress: false }"),
+				"{ path: a.csv, rootIssueId: " + ROOT + " }", "{ path: b.csv, rootIssueId: 60 }");
+
+		assertThat(run(config, List.of(), true, null)).isEqualTo(0);
+
+		verify(client, never()).createIssue(anyMap());
+		verify(client, never()).updateIssue(anyLong(), anyMap());
+		verify(client, never()).listProjectIssues();
+		// dry-run では Redmine を変更しないので、ルートごとに1回だけ取得する
+		verify(client, times(1)).listIssueDescendants(ROOT);
+		verify(client, times(1)).listIssueDescendants(60L);
+		String log = logText();
+		// 1つ目のファイル（ルート #50）の親 #1 も、最後のファイルの後の自動完了で判定する
+		assertThat(log).contains("DRY_RUN LOGICAL_DELETE #6").contains("DRY_RUN AUTO_CLOSE #1");
+	}
+
+	@Test
+	@DisplayName("ルートチケットがなければ従来どおりプロジェクト全体を取得する")
+	void noRoots_fullProjectFetch() throws IOException {
+		twoRootsFixture();
+		csv("a.csv", "1,サマリ,A,");
+		Path config = config(false, "a.csv");
+
+		assertThat(run(config, List.of(), false, null)).isEqualTo(0);
+
+		verify(client, times(2)).listProjectIssues(); // ファイルの同期・論理削除
+		verify(client, never()).listIssueDescendants(anyLong());
+		verify(client, never()).getIssue(anyLong());
+	}
+
+	@Test
+	@DisplayName("ルートチケットのあるファイルとないファイルがあれば、論理削除はプロジェクト全体を取得する")
+	void mixedRoots_fullProjectFetchForDelete() throws IOException {
+		twoRootsFixture();
+		csv("a.csv", "1,サマリ,A,");
+		csv("b.csv", "4,サマリ,別のWBS,");
+		Path config = config(false, "{ path: a.csv, rootIssueId: " + ROOT + " }", "b.csv");
+
+		assertThat(run(config, List.of(), false, null)).isEqualTo(0);
+
+		verify(client, times(1)).listIssueDescendants(ROOT); // a.csv の同期
+		verify(client, times(2)).listProjectIssues(); // b.csv の同期・論理削除
+		assertThat(deleted).containsExactlyInAnyOrder(2L, 3L, 5L, 6L, 7L, 8L, 60L);
+	}
+
+	@Test
+	@DisplayName("ルートの配下にない同じプロジェクトのチケット（ルートの下へ移すもの）は個別に取得して更新し、別プロジェクトはエラー")
+	void scopedFetch_rowOutsideRoot() throws IOException {
+		twoRootsFixture();
+		Map<String, Object> other = issue(9, "別PJ", 6, null);
+		other.put("project", Map.of("id", 99L, "name", "別PJ"));
+		redmine.put(9L, other);
+		csv("a.csv", "1,サマリ,A,", "4,サマリ,別のWBS,", "9,サマリ,別PJ,");
+		Path config = config(false, "{ path: a.csv, rootIssueId: " + ROOT + " }");
+
+		int exit = run(config, List.of(), false, null);
+
+		assertThat(exit).isEqualTo(1); // #9 の行だけエラー
+		verify(client).updateIssue(Mockito.eq(4L), Mockito.argThat(payload -> Long.valueOf(ROOT).equals(
+				payload.get("parent_issue_id"))));
+		verify(client, never()).updateIssue(Mockito.eq(9L), anyMap());
+		verify(client, never()).listProjectIssues();
+		assertThat(logText()).contains("チケット#9 は別プロジェクト（別PJ）のチケットです");
+		// #4 は今回ルートの下へ移したので論理削除しない（子 #8 はどのファイルにもないので論理削除）
+		assertThat(deleted).doesNotContain(4L).contains(8L);
+	}
+	@Test
+	@DisplayName("「CF:名前」列の定義がルートの配下のチケットになければ（新しいWBS）、プロジェクト全体を1回だけ取得して解決する")
+	void scopedFetch_customFieldDefinitionOutsideRoot() throws IOException {
+		redmine.put(ROOT, issue(ROOT, "ルート", 6, null));
+		Map<String, Object> outside = issue(3, "ルートの外", 2, null);
+		outside.put("custom_fields", List.of(Map.of("id", 4, "name", "担当部署", "value", "")));
+		redmine.put(3L, outside);
+		Files.writeString(tempDir.resolve("a.csv"), "チケットID,トラッカー,大分類,タスク,CF:担当部署\n"
+				+ ",サマリ,A,,開発\n,タスク,A,a-task,営業\n", StandardCharsets.UTF_8);
+		Path config = config(false, "{ path: a.csv, rootIssueId: " + ROOT + " }");
+
+		assertThat(run(config, List.of(), false, null)).isEqualTo(0);
+
+		verify(client).createIssue(Mockito.argThat(payload -> "A".equals(payload.get("subject"))
+				&& String.valueOf(payload.get("custom_fields")).contains("value=開発")));
+		verify(client, times(1)).listProjectIssues();
+		assertThat(deleted).isEmpty();
 	}
 }
