@@ -715,4 +715,39 @@ class SyncConfigServiceTests {
 			assertThat(project.getSync().getDeletion()).isNull();
 		}
 	}
+
+	@Nested
+	@DisplayName("ReopenParentsConfig読み込みテスト")
+	class LoadReopenParentsConfigTests {
+
+		@Test
+		@DisplayName("reopenParents を読み込む（環境変数の既定値を展開、省略した項目は既定値）")
+		void loadConfig_withReopenParents(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir)
+				throws java.io.IOException {
+			java.nio.file.Path config = dir.resolve("sync-config.yml");
+			java.nio.file.Files.writeString(config, """
+					projects:
+					  - name: a
+					    redmine: { baseUrl: 'http://127.0.0.1:1', apiKey: k, projectId: p }
+					    sync:
+					      reopenParents: { enabled: "${NO_SUCH_ENV_REOPEN:true}", status: "${NO_SUCH_ENV_STATUS:進行中}" }
+					  - name: b
+					    redmine: { baseUrl: 'http://127.0.0.1:1', apiKey: k, projectId: p }
+					    sync:
+					      reopenParents: { status: " " }
+					  - name: c
+					    redmine: { baseUrl: 'http://127.0.0.1:1', apiKey: k, projectId: p }
+					    sync:
+					      trackerMap: { タスク: 2 }
+					""");
+			service.loadConfig(config.toString());
+
+			List<ProjectConfig> projects = service.getAllProjects();
+			assertThat(projects.get(0).getSync().getReopenParents().isEnabled()).isTrue();
+			assertThat(projects.get(0).getSync().getReopenParents().getStatus()).isEqualTo("進行中");
+			assertThat(projects.get(1).getSync().getReopenParents().isEnabled()).isFalse();
+			assertThat(projects.get(1).getSync().getReopenParents().getStatus()).isNull();
+			assertThat(projects.get(2).getSync().getReopenParents()).isNull();
+		}
+	}
 }

@@ -573,6 +573,14 @@ public class SettingsWindow extends JFrame {
         form.check("Excel にない子チケットを無視して判定する", "sync.autoCloseParents.ignoreNotInExcel", false,
                 "オン: Redmine で手動作成した子チケットなどを無視して判定する（無視した子は変更しない）");
 
+        form.note("完了済みの親チケットの再オープン: Redmine は完了した親の下に未完了の子を追加できないため、先に親を未完了に戻す");
+        form.check("完了済みの親チケットを再オープンする", "sync.reopenParents.enabled", false,
+                "オフ（既定）: 完了した親の下に未完了の子を追加・更新する行はエラーになる。"
+                        + "オン: 親とその上のチケット（ルートチケットを含む）を先に再オープンする");
+        form.text("再オープンするときのステータス", "sync.reopenParents.status", "進行中",
+                "名前または番号（未完了のステータス）。空欄なら statusMap の「進行中」→ Redmine の「進行中」→ 最初の未完了ステータス。"
+                        + "Redmine のワークフローで変更が許可されている必要がある");
+
         form.note("同期結果の書き戻し");
         form.check("各行に同期結果を書き戻す", "sync.resultColumns.enabled", true,
                 "各行に「最終同期日時」「同期結果」「エラー理由」を書き戻す（dry-run では書かない）");

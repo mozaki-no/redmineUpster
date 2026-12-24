@@ -29,6 +29,7 @@ import mozaki.redmineUpster.config.SyncConfigProperties.RedmineConfig;
 import mozaki.redmineUpster.config.SyncConfigProperties.StatusConfig;
 import mozaki.redmineUpster.config.SyncConfigProperties.SyncConfig;
 import mozaki.redmineUpster.config.SyncConfigProperties.TrackerConfig;
+import mozaki.redmineUpster.config.SyncConfigProperties.ReopenParentsConfig;
 import mozaki.redmineUpster.config.SyncConfigProperties.ResultColumnsConfig;
 import mozaki.redmineUpster.config.SyncConfigProperties.VirtualParentsConfig;
 
@@ -406,6 +407,20 @@ public class SyncConfigService {
 						Boolean.parseBoolean(expandEnvVars(ignoreNotInExcel.toString()).trim()));
 			}
 			config.setAutoCloseParents(autoClose);
+		}
+
+		Map<String, Object> reopenMap = (Map<String, Object>) map.get("reopenParents");
+		if (reopenMap != null) {
+			ReopenParentsConfig reopen = new ReopenParentsConfig();
+			Object enabled = reopenMap.get("enabled");
+			if (enabled != null) {
+				reopen.setEnabled(Boolean.parseBoolean(expandEnvVars(enabled.toString()).trim()));
+			}
+			Object status = reopenMap.get("status");
+			if (status != null && !expandEnvVars(status.toString()).isBlank()) {
+				reopen.setStatus(expandEnvVars(status.toString()).trim());
+			}
+			config.setReopenParents(reopen);
 		}
 
 		List<FileEntry> fileEntries = parseFileEntries(map.get("files"));

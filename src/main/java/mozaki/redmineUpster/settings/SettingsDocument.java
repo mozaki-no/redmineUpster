@@ -57,7 +57,7 @@ public class SettingsDocument {
     private static final List<String> REDMINE_ORDER = List.of("baseUrl", "apiKey", "projectId", "proxy");
     private static final List<String> PROXY_ORDER = List.of("host", "port", "user", "password", "noProxyHosts");
     private static final List<String> SYNC_ORDER = List.of("targets", "files", "trackerMap", "deletion", "virtualParents",
-            "autoCloseParents", "resultColumns", "status", "excel", "users", "groups", "groupMembers", "columns",
+            "autoCloseParents", "reopenParents", "resultColumns", "status", "excel", "users", "groups", "groupMembers", "columns",
             "customFieldMap",
             "customFieldDateColumns", "tracker", "backup");
     private static final List<String> COLUMNS_ORDER = List.of("ticketIdColumn", "trackerColumn", "hierarchy",
@@ -67,6 +67,7 @@ public class SettingsDocument {
     private static final List<String> STATUS_ORDER = List.of("enabled", "mode", "fixed", "statusMap");
     private static final List<String> AUTO_CLOSE_ORDER = List.of("enabled", "status", "inProgress",
             "inProgressStatus", "ignoreNotInExcel");
+    private static final List<String> REOPEN_PARENTS_ORDER = List.of("enabled", "status");
     private static final List<String> DELETION_ORDER = List.of("statusId", "keepManualIssues");
     private static final List<String> VIRTUAL_PARENTS_ORDER = List.of("enabled", "trackerId", "status");
     private static final List<String> FILE_ORDER = List.of("path", "rootIssueId");
@@ -779,6 +780,7 @@ public class SettingsDocument {
             case "columns" -> COLUMNS_ORDER;
             case "status" -> STATUS_ORDER;
             case "autoCloseParents" -> AUTO_CLOSE_ORDER;
+            case "reopenParents" -> REOPEN_PARENTS_ORDER;
             case "virtualParents" -> VIRTUAL_PARENTS_ORDER;
             case "deletion" -> DELETION_ORDER;
             case "file" -> FILE_ORDER;
@@ -820,7 +822,8 @@ public class SettingsDocument {
         case "project" -> "redmine".equals(name) || "sync".equals(name) ? name : "";
         case "redmine" -> "proxy".equals(name) ? name : "";
         case "sync" -> switch (name) {
-            case "columns", "status", "autoCloseParents", "virtualParents", "deletion", "files" -> name;
+            case "columns", "status", "autoCloseParents", "reopenParents", "virtualParents", "deletion", "files" ->
+                name;
             default -> "";
             };
         default -> "";
