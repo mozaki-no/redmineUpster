@@ -11,6 +11,7 @@ import java.util.Map;
 import java.util.Set;
 
 import mozaki.redmineUpster.config.SyncConfigProperties.AutoCloseParentsConfig;
+import mozaki.redmineUpster.config.SyncConfigProperties.ReopenParentsConfig;
 import mozaki.redmineUpster.config.SyncConfigProperties.StatusConfig;
 import mozaki.redmineUpster.service.RedmineClient;
 
@@ -256,6 +257,50 @@ public final class ParentAutoCloser {
         String label = configured != null && !configured.isBlank() && !isNumeric(configured.trim())
                 ? configured.trim() : label(id, statusMap, statuses, DEFAULT_IN_PROGRESS_NAMES);
         return new TargetStatus(id, label);
+    }
+
+    /**
+     * 完了済みの親チケットを再オープンするときのステータスを決めます。
+     * <p>
+     * 設定 reopenParents.status（名前またはID）→ statusMap の「進行中」「作業中」→ Redmine の「進行中」「作業中」→
+     * 最初の未完了ステータスの順です。
+     * </p>
+     *
+     * @return ステータス（未完了のステータスがない場合は null）
+     * @throws IllegalArgumentException 設定したステータスが見つからない・終了ステータスの場合
+     */
+    public static TargetStatus resolveReopen(ReopenParentsConfig config, StatusConfig statusConfig,
+            Map<String, Long> statuses, Set<Long> closedStatusIds) {
+        Map<String, String> statusMap = statusConfig != null && statusConfig.getStatusMap() != null
+                ? statusConfig.getStatusMap() : Map.of();
+        String configured = config != null ? config.getStatus() : null;
+        if (configured != null && !configured.isBlank()) {
+            Long id = resolveStatusId(configured, statusConfig, statuses);
+            if (id == null) {
+                throw new IllegalArgumentException("sync.reopenParents.status「" + configured
+                        + "」が Redmine のステータスにありません（ステータス名・statusMap の名前・ステータスIDのいずれかを"
+                        + "指定してください）");
+            }
+            if (closedStatusIds.contains(id)) {
+                throw new IllegalArgumentException("sync.reopenParents.status「" + configured + "」（status_id=" + id
+                        + "）は終了したチケット扱いのステータスです。未完了のステータスを指定してください");
+            }
+            return new TargetStatus(id, isNumeric(configured.trim())
+                    ? label(id, statusMap, statuses, DEFAULT_IN_PROGRESS_NAMES) : configured.trim());
+        }
+        Long id = null;
+        for (String name : DEFAULT_IN_PROGRESS_NAMES) {
+            Long found = statusId(name, statusMap, statuses);
+            if (found != null && statuses.containsValue(found) && !closedStatusIds.contains(found)) {
+                id = found;
+                break;
+            }
+        }
+        if (id == null) {
+            id = newStatusId(statuses, closedStatusIds);
+        }
+        return id == null ? null
+                : new TargetStatus(id, label(id, statusMap, statuses, DEFAULT_IN_PROGRESS_NAMES));
     }
 
     /**
