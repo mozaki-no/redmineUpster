@@ -366,6 +366,7 @@ public class SyncRunner {
             validationErrors.addAll(validateRootIssues(jobs, client, deleteStatusId(syncConfig), state, logger));
             validationErrors.addAll(validateVirtualParentStatus(jobs, projectConfig, client, cliVirtualParents,
                     state, logger));
+            validationErrors.addAll(validateReopenParents(jobs, projectConfig, client, state, logger));
             if (!validationErrors.isEmpty()) {
                 logger.error("入力ファイルの検証エラー: " + validationErrors.size() + "件（Redmineは更新していません）");
                 for (String error : validationErrors) {
@@ -423,6 +424,9 @@ public class SyncRunner {
                 logger.info("Total: " + state.total);
                 logger.info("Success: " + state.success);
                 logger.info("Errors: " + state.ticketErrors);
+                if (state.reopenStatus != null) {
+                    logger.info("Reopened Parents: " + state.reopenedIssueIds.size() + (dryRun ? "（予定）" : ""));
+                }
             }
             if (!state.errors.isEmpty()) {
                 logger.warn("Error details:");
@@ -537,7 +541,11 @@ public class SyncRunner {
         private Integer deletedStatusId;
         /** 仮想親を作成するときのステータスID（sync.virtualParents.status。未設定なら null） */
         private Long virtualParentStatusId;
-        /** 終了ステータスのID（親チケットの自動完了が有効な場合だけ取得。取得できなければ null） */
+        /** 完了済みの親チケットを再オープンするときのステータス（sync.reopenParents。無効なら null） */
+        private ParentAutoCloser.TargetStatus reopenStatus;
+        /** 再オープンした（dry-run では再オープンする予定の）親チケット */
+        private final Set<Long> reopenedIssueIds = new LinkedHashSet<>();
+        /** 終了ステータスのID（親チケットの自動完了・再オープンが有効な場合だけ取得。取得できなければ null） */
         private Set<Long> closedStatusIds;
         /** 論理削除のために読み込んだ（同期しない）sync.files のファイルのチケットID（親チケットの自動完了でも使用） */
         private final Map<Path, Set<Long>> listedIssueIds = new HashMap<>();
@@ -1041,6 +1049,51 @@ public class SyncRunner {
     }
 
     /**
+     * sync.reopenParents（完了済みの親チケットの再オープン）のステータスを解決します（有効な場合だけ）。
+     * 決められない場合は検証エラーにします（Redmineには書き込まない）。
+     */
+    private static List<String> validateReopenParents(List<FileJob> jobs, ProjectConfig projectConfig,
+            RedmineClient client, RunState state, FileLogger logger) {
+        SyncConfig syncConfig = projectConfig.getSync();
+        if (!isReopenParentsEnabled(syncConfig) || jobs.stream().noneMatch(job -> job.doTickets)) {
+            return List.of();
+        }
+        Map<String, Long> statuses;
+        Set<Long> closed;
+        try {
+            statuses = client.listIssueStatuses();
+            closed = client.listClosedIssueStatusIds();
+        } catch (RuntimeException ex) {
+            return List.of("sync.reopenParents: ステータスの一覧を取得できないため、再オープンするステータスを確認できません: "
+                    + ex.getMessage());
+        }
+        if (statuses == null || statuses.isEmpty() || closed == null || closed.isEmpty()) {
+            return List.of("sync.reopenParents: Redmine のステータスの一覧に"
+                    + (statuses == null || statuses.isEmpty() ? "ステータス" : "終了したチケット扱いのステータス")
+                    + "がないため、親チケットの再オープンを判定できません");
+        }
+        try {
+            ParentAutoCloser.TargetStatus target = ParentAutoCloser.resolveReopen(syncConfig.getReopenParents(),
+                    syncConfig.getStatus(), statuses, closed);
+            if (target == null) {
+                return List.of("sync.reopenParents: Redmine に未完了のステータスがないため、親チケットを再オープンできません");
+            }
+            state.reopenStatus = target;
+            state.closedStatusIds = closed;
+            logger.info("Reopen Parents: true (status 「" + target.label() + "」 status_id=" + target.id()
+                    + "。完了済みの親チケットに未完了の子を追加・更新するときに再オープンします)");
+            return List.of();
+        } catch (IllegalArgumentException ex) {
+            return List.of(ex.getMessage());
+        }
+    }
+
+    private static boolean isReopenParentsEnabled(SyncConfig syncConfig) {
+        return syncConfig != null && syncConfig.getReopenParents() != null
+                && syncConfig.getReopenParents().isEnabled();
+    }
+
+    /**
      * 新規作成する仮想親に、作成時のステータス（解決済みのID）を設定します（既存の仮想親は変更しない）。
      */
     static List<DiffItem> withVirtualParentCreateStatus(List<DiffItem> items, Long statusId) {
@@ -1157,9 +1210,9 @@ public class SyncRunner {
                 }
             }
 
-            // 親チケットの自動完了が有効な場合、親の行はステータス列が空欄なら Redmine の現在のステータスのままにする
+            // 親チケットの自動完了・再オープンが有効な場合、親の行はステータス列が空欄なら Redmine の現在のステータスのままにする
             // （日付から決めたステータスで毎回戻して、また自動で完了・進行中にする、を繰り返さないため）
-            if (isAutoCloseEnabled(syncConfig)) {
+            if (isAutoCloseEnabled(syncConfig) || state.reopenStatus != null) {
                 items = keepParentStatuses(items, projectIssues, logger);
             }
 
@@ -1172,8 +1225,12 @@ public class SyncRunner {
 
             // 同期実行（論理削除は全ファイルの同期後）
             logger.info("Executing sync...");
+            ParentReopener.Settings reopenSettings = state.reopenStatus == null ? null
+                    : new ParentReopener.Settings(state.reopenStatus.id(), state.closedStatusIds,
+                            Set.copyOf(state.reopenedIssueIds));
             SyncResult result = syncExecutor.execute(items, projectIssues, List.of(), projectConfig, client,
-                    dryRun, logger, forceUpdate, job.rootIssueId);
+                    dryRun, logger, forceUpdate, job.rootIssueId, reopenSettings);
+            state.reopenedIssueIds.addAll(result.reopenedIssueIds());
             state.ticketsSynced = true;
             if (result.plannedIssues() != null) {
                 state.planned.addAll(result.plannedIssues());
@@ -1197,13 +1254,16 @@ public class SyncRunner {
             }
 
             // 新規作成したチケットIDと同期結果を入力ファイルへ書き戻す（1回の書き込み）
-            if (!dryRun && isAutoCloseEnabled(syncConfig)) {
+            if (!dryRun && (isAutoCloseEnabled(syncConfig) || (multi && state.reopenStatus != null))) {
                 // 親チケットの自動完了の後に、変更したステータスと合わせて1回で書き戻す
+                // （再オープンが有効な複数ファイルの同期では、後のファイルの同期でこのファイルの親の行を再オープンすることがある）
                 job.pendingCreatedIssueIds = new HashMap<>(result.createdIssueIds());
                 job.pendingOutcomes = new HashMap<>(result.rowOutcomes() != null ? result.rowOutcomes() : Map.of());
             } else if (!dryRun) {
                 writeBackTicketIds(job, projectConfig, result.createdIssueIds(),
-                        syncResults(job, result.rowOutcomes(), state, null), null, writeBackState, logger);
+                        syncResults(job, result.rowOutcomes(), state, null),
+                        statusValues(job, projectConfig, reopenedStatuses(job, state), logger), writeBackState,
+                        logger);
             } else if (state.resultColumns != null) {
                 logger.info("dry-run のため、チケットID・同期結果は入力ファイルに書き込みません");
             }
@@ -1387,8 +1447,10 @@ public class SyncRunner {
                 Map<Integer, RowOutcome> outcomes = job.pendingOutcomes;
                 job.pendingOutcomes = null;
                 job.pendingCreatedIssueIds = null;
+                markReopenedAsUpdated(job, outcomes, state);
                 writeBackTicketIds(job, projectConfig, createdIssueIds, syncResults(job, outcomes, state, reason),
-                        null, job.writeBack, logger);
+                        statusValues(job, projectConfig, reopenedStatuses(job, state), logger), job.writeBack,
+                        logger);
                 continue;
             }
             if (state.resultColumns == null || job.resultsWritten || !job.doTickets || job.parsed == null) {
@@ -1661,6 +1723,10 @@ public class SyncRunner {
                         : current != null ? current.statusId() : null;
                 nodes.put(planned.issueId(), new ParentAutoCloser.Node(planned.parentId(), status, planned.subject()));
             }
+            for (Long id : state.reopenedIssueIds) {
+                nodes.computeIfPresent(id, (key, node) -> new ParentAutoCloser.Node(node.parentId(),
+                        state.reopenStatus.id(), node.subject()));
+            }
             if (state.deletedStatusId != null) {
                 for (Long id : state.deletedIssueIds) {
                     ParentAutoCloser.Node current = nodes.get(id);
@@ -1779,24 +1845,24 @@ public class SyncRunner {
     }
 
     /**
-     * 親チケットの自動完了のために後回しにした書き戻しを行います（ファイルごとに1回の書き込み・.bak も1つ）。
+     * 親チケットの自動完了・再オープンのために後回しにした書き戻しを行います（ファイルごとに1回の書き込み・.bak も1つ）。
      * <p>
      * 新規作成したチケットID・同期結果に加えて、自動でステータスを変えた親の行はステータス列（ある場合だけ）に
      * ステータス名を書き、同期結果を「更新」（作成・更新の行はそのまま）にします。ステータスの変更に失敗した
-     * 行は「エラー」と理由にします。
+     * 行は「エラー」と理由にします。再オープンした親の行も同じです（その後で自動完了などをした場合はその結果を優先）。
      * </p>
      *
      * @param autoClosed 自動完了の結果（行わなかった場合は null）
      */
     private void flushPendingWriteBacks(List<FileJob> jobs, ProjectConfig projectConfig,
             ParentAutoCloser.Result autoClosed, RunState state, FileLogger logger) {
-        String statusColumn = statusColumn(projectConfig);
         for (FileJob job : jobs) {
             if (job.pendingOutcomes == null) {
                 continue;
             }
             Map<Integer, RowOutcome> outcomes = new HashMap<>(job.pendingOutcomes);
-            Map<Integer, String> statuses = new TreeMap<>();
+            markReopenedAsUpdated(job, outcomes, state);
+            Map<Integer, String> statuses = reopenedStatuses(job, state);
             if (autoClosed != null) {
                 for (ParentAutoCloser.Change change : autoClosed.completed()) {
                     Integer row = job.rowByIssueId.get(change.issueId());
@@ -1816,24 +1882,57 @@ public class SyncRunner {
                     }
                 });
             }
-            TicketIdWriter.ColumnValues statusValues = null;
-            if (!statuses.isEmpty()) {
-                if (job.parsed != null && job.parsed.headers().contains(statusColumn)) {
-                    statusValues = new TicketIdWriter.ColumnValues(statusColumn, statuses);
-                    logger.info("自動で変更したステータスを「" + statusColumn + "」列の " + statuses.size() + "行に書き戻します: "
-                            + job.filePath);
-                } else {
-                    logger.info("「" + statusColumn + "」列がないため、自動で変更したステータスは書き戻しません: "
-                            + job.filePath);
-                }
-            }
             Map<Integer, Long> createdIssueIds = job.pendingCreatedIssueIds;
             job.pendingOutcomes = null;
             job.pendingCreatedIssueIds = null;
             writeBackTicketIds(job, projectConfig, createdIssueIds, syncResults(job, outcomes, state, null),
-                    statusValues, job.writeBack, logger);
+                    statusValues(job, projectConfig, statuses, logger), job.writeBack, logger);
             state.writeBack.failed |= job.writeBack.failed;
         }
+    }
+
+    /**
+     * ファイルの行のうち、再オープンした親チケットの行に書き戻すステータス名を返します（行番号 → ステータス名）。
+     */
+    private static Map<Integer, String> reopenedStatuses(FileJob job, RunState state) {
+        Map<Integer, String> statuses = new TreeMap<>();
+        for (Long issueId : state.reopenedIssueIds) {
+            Integer row = job.rowByIssueId.get(issueId);
+            if (row != null) {
+                statuses.put(row, state.reopenStatus.label());
+            }
+        }
+        return statuses;
+    }
+
+    /**
+     * 再オープンした親チケットの行が「変更なし」なら「更新」にします（後のファイルの同期で再オープンした行を含む）。
+     */
+    private static void markReopenedAsUpdated(FileJob job, Map<Integer, RowOutcome> outcomes, RunState state) {
+        for (Integer row : reopenedStatuses(job, state).keySet()) {
+            RowOutcome current = outcomes.get(row);
+            if (current != null && current.status() == RowOutcome.Status.UNCHANGED) {
+                outcomes.put(row, RowOutcome.of(RowOutcome.Status.UPDATED));
+            }
+        }
+    }
+
+    /**
+     * ステータス列へ書き戻す値を作ります（書き戻す行がない・ステータス列がない場合は null）。
+     */
+    private static TicketIdWriter.ColumnValues statusValues(FileJob job, ProjectConfig projectConfig,
+            Map<Integer, String> statuses, FileLogger logger) {
+        if (statuses.isEmpty()) {
+            return null;
+        }
+        String statusColumn = statusColumn(projectConfig);
+        if (job.parsed == null || !job.parsed.headers().contains(statusColumn)) {
+            logger.info("「" + statusColumn + "」列がないため、自動で変更したステータスは書き戻しません: " + job.filePath);
+            return null;
+        }
+        logger.info("自動で変更したステータスを「" + statusColumn + "」列の " + statuses.size() + "行に書き戻します: "
+                + job.filePath);
+        return new TicketIdWriter.ColumnValues(statusColumn, statuses);
     }
 
     private static String statusColumn(ProjectConfig projectConfig) {

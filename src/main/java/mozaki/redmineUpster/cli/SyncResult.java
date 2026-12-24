@@ -16,6 +16,7 @@ import java.util.Set;
  * @param rowOutcomes ファイルの行ごとの結果（行番号 → 結果。仮想親は含まない）。「同期結果」列への書き戻しに使用
  * @param plannedIssues 同期したチケットの同期後の状態（親・ステータス。dry-run の作成予定は負の仮ID）。
  *        親チケットの自動完了に使用
+ * @param reopenedIssueIds 再オープンした（dry-run では再オープンする予定の）親チケットのID（設定 sync.reopenParents）
  */
 public record SyncResult(
     int totalCount,
@@ -25,7 +26,8 @@ public record SyncResult(
     Map<Integer, Long> createdIssueIds,
     Set<Long> createdVirtualIssueIds,
     Map<Integer, RowOutcome> rowOutcomes,
-    List<PlannedIssue> plannedIssues
+    List<PlannedIssue> plannedIssues,
+    Set<Long> reopenedIssueIds
 ) {
 
     /**
@@ -40,6 +42,16 @@ public record SyncResult(
      */
     public record PlannedIssue(long issueId, int rowNumber, boolean virtual, Long parentId, Long statusId,
             String subject) {
+    }
+
+    /**
+     * 親チケットの再オープンがない場合の結果を作成します。
+     */
+    public SyncResult(int totalCount, int successCount, int errorCount, List<String> errors,
+            Map<Integer, Long> createdIssueIds, Set<Long> createdVirtualIssueIds,
+            Map<Integer, RowOutcome> rowOutcomes, List<PlannedIssue> plannedIssues) {
+        this(totalCount, successCount, errorCount, errors, createdIssueIds, createdVirtualIssueIds, rowOutcomes,
+                plannedIssues, Set.of());
     }
 
     /**

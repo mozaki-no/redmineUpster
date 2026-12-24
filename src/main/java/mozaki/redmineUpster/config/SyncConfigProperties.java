@@ -226,6 +226,11 @@ public class SyncConfigProperties {
 		private AutoCloseParentsConfig autoCloseParents;
 
 		/**
+		 * 完了済みの親チケットの再オープン（未完了の子チケットを追加・更新する前に親を未完了に戻す）の設定。
+		 */
+		private ReopenParentsConfig reopenParents;
+
+		/**
 		 * このプロジェクトを更新する Excel/CSV ファイルの一覧（任意。相対パスは設定ファイルのフォルダ基準で、
 		 * 読み込み時に絶対パスへ変換済み）。
 		 * <p>
@@ -286,6 +291,28 @@ public class SyncConfigProperties {
 		 * 判定に使う子が1つもない親は完了にしません。無視した子チケットは変更しません。
 		 */
 		private boolean ignoreNotInExcel;
+	}
+
+	/**
+	 * 完了済みの親チケットの再オープンの設定クラス。
+	 * <p>
+	 * Redmine は完了した親チケットの下に未完了の子チケットを追加・更新できません。有効にすると、未完了の子を
+	 * 書き込む直前に、親チケットとその祖先（ルートチケットとその祖先を含む）のうち完了しているものを、
+	 * 浅い階層から順に再オープンします。子が完了している場合・変更がない場合は再オープンしません。
+	 * </p>
+	 */
+	@Data
+	public static class ReopenParentsConfig {
+		/**
+		 * 完了済みの親チケットを再オープンするかどうか（既定: false）。
+		 */
+		private boolean enabled;
+
+		/**
+		 * 再オープンするときのステータス（名前またはID。未完了のステータス）。未設定の場合は statusMap の
+		 * 「進行中」「作業中」→ Redmine の「進行中」「作業中」→ 最初の未完了ステータスの順に決めます。
+		 */
+		private String status;
 	}
 
 	/**

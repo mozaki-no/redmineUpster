@@ -39,6 +39,8 @@ import mozaki.redmineUpster.util.DateParser;
  *   <li>論理削除: Excelにないプロジェクト内のチケットのステータスを変更（物理削除はしない）</li>
  *   <li>仮想親（ファイルに行がない祖先）: CREATE/UPDATE は行と同じ。作成時だけ説明に目印を入れ、
  *       ステータスは送らず、チケットIDの書き戻し対象にしない</li>
+ *   <li>親チケットの再オープン（設定が有効な場合だけ）: 未完了のチケットを書き込む直前に、完了済みの親と祖先を
+ *       再オープンする（{@link ParentReopener}）</li>
  * </ul>
  * DBは使わず、Redmineの現在の状態を正とします。
  * </p>
@@ -100,6 +102,36 @@ public class SyncExecutor {
             FileLogger logger,
             boolean forceUpdate,
             Long rootIssueId) {
+        return execute(items, projectIssues, logicalDeleteCandidates, projectConfig, client, dryRun, logger,
+                forceUpdate, rootIssueId, null);
+    }
+
+    /**
+     * 同期を実行します（完了済みの親チケットを再オープンする場合）。
+     *
+     * @param items 差分アイテム
+     * @param projectIssues 同期開始時に取得した同期先プロジェクトのチケット（チケットID → チケット情報）
+     * @param logicalDeleteCandidates 論理削除候補のチケットID
+     * @param projectConfig プロジェクト設定
+     * @param client Redmineクライアント
+     * @param dryRun ドライランの場合はtrue（Redmineへの書き込みを行わない）
+     * @param logger ファイルロガー
+     * @param forceUpdate 変更なしスキップを無効化する場合はtrue
+     * @param rootIssueId ルートチケットのID（null可）
+     * @param reopenSettings 完了済みの親チケットの再オープンの設定（null なら再オープンしない）
+     * @return 同期結果
+     */
+    SyncResult execute(
+            List<DiffItem> items,
+            Map<Long, Map<String, Object>> projectIssues,
+            List<Long> logicalDeleteCandidates,
+            ProjectConfig projectConfig,
+            RedmineClient client,
+            boolean dryRun,
+            FileLogger logger,
+            boolean forceUpdate,
+            Long rootIssueId,
+            ParentReopener.Settings reopenSettings) {
 
         int totalCount = items.size();
         int successCount = 0;
@@ -141,6 +173,8 @@ public class SyncExecutor {
         // dry-run で作成予定の行の仮ID（行番号 → 仮ID）と、同期後の状態（親チケットの自動完了に使用）
         Map<Integer, Long> placeholderIds = new HashMap<>();
         List<SyncResult.PlannedIssue> planned = new ArrayList<>();
+        ParentReopener reopener = reopenSettings == null ? null
+                : new ParentReopener(reopenSettings, currentIssues, client, dryRun, logger);
 
         for (DiffItem item : ordered) {
             try {
@@ -179,8 +213,13 @@ public class SyncExecutor {
                         plannedCreates.add(item.rowNumber());
                         long placeholder = nextPlaceholderId.getAndDecrement();
                         placeholderIds.put(item.rowNumber(), placeholder);
-                        planned.add(planned(item, placeholder, issuePayload, rowIssueIds, placeholderIds,
-                                rootIssueId));
+                        SyncResult.PlannedIssue plannedCreate = planned(item, placeholder, issuePayload, rowIssueIds,
+                                placeholderIds, rootIssueId);
+                        planned.add(plannedCreate);
+                        if (reopener != null) {
+                            reopener.reopenAncestors(item, plannedCreate);
+                            reopener.record(plannedCreate);
+                        }
                         logger.info("DRY_RUN CREATE " + item.label() + " subject=" + item.subject()
                                 + " tracker_id=" + item.trackerId() + parentLabel(item, virtualPaths, rootIssueId)
                                 + (item.virtual() && issuePayload.get("status_id") != null
@@ -193,6 +232,11 @@ public class SyncExecutor {
                         // 仮想親の目印（次回以降の再識別で優先する）。説明は作成時だけ設定し、更新・比較はしない
                         issuePayload.put("description", VirtualParentMatcher.MARKER);
                     }
+                    if (reopener != null) {
+                        // 完了済みの親の下には未完了のチケットを追加できないため、先に親を再オープンする（IDは未確定なので仮ID）
+                        reopener.reopenAncestors(item, planned(item, nextPlaceholderId.getAndDecrement(),
+                                issuePayload, rowIssueIds, placeholderIds, rootIssueId));
+                    }
                     logger.debug("API Request: POST " + client.getBaseUrl() + "/issues.json");
                     logger.debug("Request body: " + formatPayloadForLog(issuePayload));
                     Long issueId = client.createIssue(issuePayload);
@@ -203,7 +247,12 @@ public class SyncExecutor {
                         continue;
                     }
                     rowIssueIds.put(item.rowNumber(), issueId);
-                    planned.add(planned(item, issueId, issuePayload, rowIssueIds, placeholderIds, rootIssueId));
+                    SyncResult.PlannedIssue created = planned(item, issueId, issuePayload, rowIssueIds,
+                            placeholderIds, rootIssueId);
+                    planned.add(created);
+                    if (reopener != null) {
+                        reopener.record(created);
+                    }
                     if (item.virtual()) {
                         createdVirtualIssueIds.add(issueId);
                     } else {
@@ -229,7 +278,9 @@ public class SyncExecutor {
                     // dry-runで親が新規作成予定の場合（親IDは本実行で確定する）
                     changed.add("parent_issue_id");
                 }
-                planned.add(planned(item, issueId, issuePayload, rowIssueIds, placeholderIds, rootIssueId));
+                SyncResult.PlannedIssue plannedUpdate = planned(item, issueId, issuePayload, rowIssueIds,
+                        placeholderIds, rootIssueId);
+                planned.add(plannedUpdate);
                 if (!forceUpdate && changed.isEmpty()) {
                     logger.info("skipped update for " + item.label() + " (no changes)");
                     outcome(outcomes, item, RowOutcome.Status.UNCHANGED, null);
@@ -237,7 +288,13 @@ public class SyncExecutor {
                     continue;
                 }
                 String changes = forceUpdate && changed.isEmpty() ? "(force-update)" : String.join(",", changed);
+                if (reopener != null) {
+                    reopener.reopenAncestors(item, plannedUpdate);
+                }
                 if (dryRun) {
+                    if (reopener != null) {
+                        reopener.record(plannedUpdate);
+                    }
                     logger.info("DRY_RUN UPDATE " + item.label() + " subject=" + item.subject()
                             + " tracker_id=" + item.trackerId() + parentLabel(item, virtualPaths, rootIssueId)
                             + " changes=" + changes);
@@ -248,6 +305,9 @@ public class SyncExecutor {
                 logger.debug("API Request: PUT " + client.getBaseUrl() + "/issues/" + issueId + ".json");
                 logger.debug("Request body: " + formatPayloadForLog(issuePayload));
                 client.updateIssue(issueId, issuePayload);
+                if (reopener != null) {
+                    reopener.record(plannedUpdate);
+                }
                 logger.info("updated issue " + issueId + " for " + item.label() + " changes=" + changes);
                 outcome(outcomes, item, RowOutcome.Status.UPDATED, null);
                 successCount++;
@@ -259,6 +319,18 @@ public class SyncExecutor {
             }
         }
 
+        Set<Long> reopenedIssueIds = reopener == null ? Set.of() : reopener.reopenedIssueIds();
+        if (!reopenedIssueIds.isEmpty()) {
+            // 再オープンした親がこのファイルの「変更なし」の行なら「更新」にする
+            rowIssueIds.forEach((row, issueId) -> {
+                RowOutcome current = outcomes.get(row);
+                if (reopenedIssueIds.contains(issueId) && current != null
+                        && current.status() == RowOutcome.Status.UNCHANGED) {
+                    outcomes.put(row, RowOutcome.of(RowOutcome.Status.UPDATED));
+                }
+            });
+        }
+
         // 論理削除（Excelにないプロジェクト内のチケット。Redmineで手動作成したチケットも含む）
         SyncResult deleted = executeLogicalDelete(logicalDeleteCandidates, currentIssues, projectConfig, client,
                 dryRun, logger);
@@ -267,7 +339,7 @@ public class SyncExecutor {
         errors.addAll(deleted.errors());
 
         return new SyncResult(totalCount, successCount, errors.size(), errors, createdIssueIds,
-                createdVirtualIssueIds, outcomes, planned);
+                createdVirtualIssueIds, outcomes, planned, reopenedIssueIds);
     }
 
     /**
