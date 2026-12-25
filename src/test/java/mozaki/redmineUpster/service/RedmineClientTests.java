@@ -11,6 +11,7 @@ import static org.hamcrest.Matchers.is;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Instant;
 import java.util.Map;
 
 import org.junit.jupiter.api.DisplayName;
@@ -249,5 +250,43 @@ class RedmineClientTests {
 		assertThat(issues.keySet()).containsExactly(11L, 12L);
 		assertThat(Files.readString(logger.getLogFile())).contains("[WARN]")
 				.contains("#10 の子孫でないチケットが 5件含まれていました");
+	}
+
+	@Test
+	@DisplayName("更新日時以降のチケットは updated_on=>=（秒単位・UTC）で取得する（ルートがあれば parent_id=~ も付ける）")
+	void listIssuesUpdatedSince_usesUpdatedOnFilter() {
+		RestTemplate restTemplate = new RestTemplate();
+		MockRestServiceServer server = MockRestServiceServer.bindTo(restTemplate).build();
+		server.expect(requestTo("http://redmine.local/issues.json?project_id=proj&subproject_id=!*&status_id=*"
+				+ "&parent_id=~10&updated_on=%3E%3D2026-12-25T01:02:03Z&limit=100&offset=0"))
+				.andRespond(withSuccess(issuesJson(new long[][] { { 12, 11 } }, 1), MediaType.APPLICATION_JSON));
+		server.expect(requestTo("http://redmine.local/issues.json?project_id=proj&subproject_id=!*&status_id=*"
+				+ "&updated_on=%3E%3D2026-12-25T01:02:03Z&limit=100&offset=0"))
+				.andRespond(withSuccess(issuesJson(new long[][] {}, 0), MediaType.APPLICATION_JSON));
+
+		RedmineClient client = new RedmineClient("http://redmine.local", "key", "proj", restTemplate);
+		Instant since = Instant.parse("2026-12-25T01:02:03.456Z");
+		// 親 #11 が変更分になくても絞り込まない
+		assertThat(client.listIssuesUpdatedSince(10L, since).keySet()).containsExactly(12L);
+		assertThat(client.listIssuesUpdatedSince(null, since)).isEmpty();
+		server.verify();
+	}
+
+	@Test
+	@DisplayName("件数は limit=1 の total_count で取得する（なければ -1）")
+	void countIssues_usesTotalCount() {
+		RestTemplate restTemplate = new RestTemplate();
+		MockRestServiceServer server = MockRestServiceServer.bindTo(restTemplate).build();
+		server.expect(requestTo("http://redmine.local/issues.json?project_id=proj&subproject_id=!*&status_id=*"
+				+ "&parent_id=~10&limit=1&offset=0"))
+				.andRespond(withSuccess(issuesJson(new long[][] { { 11, 10 } }, 9000), MediaType.APPLICATION_JSON));
+		server.expect(requestTo("http://redmine.local/issues.json?project_id=proj&subproject_id=!*&status_id=*"
+				+ "&limit=1&offset=0"))
+				.andRespond(withSuccess("{}", MediaType.APPLICATION_JSON));
+
+		RedmineClient client = new RedmineClient("http://redmine.local", "key", "proj", restTemplate);
+		assertThat(client.countIssues(10L)).isEqualTo(9000);
+		assertThat(client.countIssues(null)).isEqualTo(-1);
+		server.verify();
 	}
 }

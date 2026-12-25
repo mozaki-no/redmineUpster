@@ -1,6 +1,8 @@
 package mozaki.redmineUpster.service;
 
 import java.net.URI;
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -190,6 +192,41 @@ public class RedmineClient {
 	}
 
 	/**
+	 * 指定した日時以降に更新されたチケットを取得します（クローズ済みを含む、サブプロジェクトは含まない）。
+	 * <p>
+	 * {@link #listProjectIssues} / {@link #listIssueDescendants} の条件に {@code updated_on=>=<日時>} を加えて
+	 * ページングで取得します。親子関係での絞り込みはしません（変更分だけでは親をたどれないため、呼び出し側で行う）。
+	 * </p>
+	 *
+	 * @param rootId 親（ルート）チケットのID（null ならプロジェクト全体）
+	 * @param since この日時以降（秒単位・UTC）
+	 * @return チケットID → チケット情報（取得順）
+	 */
+	public Map<Long, Map<String, Object>> listIssuesUpdatedSince(Long rootId, Instant since) {
+		Map<String, String> filters = new LinkedHashMap<>(scopeFilter(rootId));
+		filters.put("updated_on", ">=" + since.truncatedTo(ChronoUnit.SECONDS));
+		Map<Long, Map<String, Object>> issues = listIssues(filters);
+		debugLog("Issues updated since " + since + " fetched: " + issues.size());
+		return issues;
+	}
+
+	/**
+	 * チケットの件数（total_count）を取得します（クローズ済みを含む、サブプロジェクトは含まない）。
+	 *
+	 * @param rootId 親（ルート）チケットのID（null ならプロジェクト全体。指定すればその子孫の件数）
+	 * @return 件数（応答に total_count がなければ -1）
+	 */
+	@SuppressWarnings("rawtypes")
+	public int countIssues(Long rootId) {
+		Map body = getIssuePage(scopeFilter(rootId), 1, 0);
+		return body != null && body.get("total_count") instanceof Number n ? n.intValue() : -1;
+	}
+
+	private static Map<String, String> scopeFilter(Long rootId) {
+		return rootId == null ? Map.of() : Map.of("parent_id", "~" + rootId);
+	}
+
+	/**
 	 * チケットの一覧から、指定したチケットの子孫（親をたどると指定したチケットに着くもの）だけを返します（順序は保持）。
 	 *
 	 * @param issues チケットID → チケット情報
@@ -254,26 +291,10 @@ public class RedmineClient {
 	 */
 	@SuppressWarnings({ "rawtypes", "unchecked" })
 	private Map<Long, Map<String, Object>> listIssues(Map<String, String> filters) {
-		if (projectId == null || projectId.isBlank()) {
-			throw new IllegalStateException("redmine.project-id is not configured");
-		}
 		Map<Long, Map<String, Object>> issues = new LinkedHashMap<>();
 		int offset = 0;
 		while (true) {
-			UriComponentsBuilder builder = UriComponentsBuilder.fromUriString(baseUrl + ISSUES_ENDPOINT)
-					.queryParam("project_id", projectId)
-					.queryParam("subproject_id", "!*")
-					.queryParam("status_id", "*");
-			filters.forEach(builder::queryParam);
-			URI uri = builder
-					.queryParam("limit", PAGE_SIZE)
-					.queryParam("offset", offset)
-					.encode()
-					.build()
-					.toUri();
-			debugLog("Request URL: GET " + uri);
-			ResponseEntity<Map> response = restTemplate.exchange(uri, HttpMethod.GET, buildEntity(null), Map.class);
-			Map body = response.getBody();
+			Map body = getIssuePage(filters, PAGE_SIZE, offset);
 			List<?> page = body != null && body.get("issues") instanceof List<?> list ? list : List.of();
 			for (Object element : page) {
 				if (element instanceof Map issue && issue.get(RESPONSE_ID_KEY) instanceof Number id) {
@@ -287,6 +308,29 @@ public class RedmineClient {
 			}
 		}
 		return issues;
+	}
+
+	/**
+	 * チケットの一覧の1ページを取得します。
+	 */
+	@SuppressWarnings("rawtypes")
+	private Map getIssuePage(Map<String, String> filters, int limit, int offset) {
+		if (projectId == null || projectId.isBlank()) {
+			throw new IllegalStateException("redmine.project-id is not configured");
+		}
+		UriComponentsBuilder builder = UriComponentsBuilder.fromUriString(baseUrl + ISSUES_ENDPOINT)
+				.queryParam("project_id", projectId)
+				.queryParam("subproject_id", "!*")
+				.queryParam("status_id", "*");
+		filters.forEach(builder::queryParam);
+		URI uri = builder
+				.queryParam("limit", limit)
+				.queryParam("offset", offset)
+				.encode()
+				.build()
+				.toUri();
+		debugLog("Request URL: GET " + uri);
+		return restTemplate.exchange(uri, HttpMethod.GET, buildEntity(null), Map.class).getBody();
 	}
 
 	/**
