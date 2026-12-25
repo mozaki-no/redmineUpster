@@ -14,6 +14,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
@@ -397,7 +398,9 @@ public class SyncRunner {
                         continue;
                     }
                 }
-                syncFile(job, multi, projectConfig, syncConfig, client, dryRun, forceUpdate, state, logger);
+                boolean reusableIssues = jobs.stream().filter(other -> other.doTickets
+                        && Objects.equals(other.rootIssueId, job.rootIssueId)).count() > 1;
+                syncFile(job, multi, reusableIssues, projectConfig, syncConfig, client, dryRun, forceUpdate, state, logger);
             }
 
             // 9. 論理削除（すべてのファイルの同期後に1回だけ）
@@ -424,6 +427,8 @@ public class SyncRunner {
                 logger.info("Total: " + state.total);
                 logger.info("Success: " + state.success);
                 logger.info("Errors: " + state.ticketErrors);
+                logger.info("Issue list fetches: full=" + state.snapshots.fullFetches() + " delta="
+                        + state.snapshots.deltaFetches() + " (file sync), final=" + state.finalFetches);
                 if (state.reopenStatus != null) {
                     logger.info("Reopened Parents: " + state.reopenedIssueIds.size() + (dryRun ? "（予定）" : ""));
                 }
@@ -515,8 +520,10 @@ public class SyncRunner {
          * dry-run ではファイルごとに取得したチケットを合わせたもの（ルートチケットごとに取得した場合は、すべてのルートの配下）
          */
         private Map<Long, Map<String, Object>> lastIssues = Map.of();
-        /** dry-run で取得したチケット（ルートチケットID → 配下のチケット。プロジェクト全体は {@link #FULL_PROJECT}） */
-        private final Map<Long, Map<Long, Map<String, Object>>> dryRunFetched = new HashMap<>();
+        /** ファイルごとの同期で使うチケットの一覧（同じ範囲は実行中に再利用する） */
+        private final IssueSnapshotCache snapshots = new IssueSnapshotCache();
+        /** 論理削除・親チケットの自動完了の前に、全件を取得し直した回数 */
+        private int finalFetches;
         /** カスタムフィールドの定義を補うために取得したチケット（ルート配下にないカスタムフィールド用。未取得は null） */
         private Map<Long, Map<String, Object>> customFieldCarriers;
         /** 検証で取得したルートチケット（同期先プロジェクト外のものを含む。チケットID → チケット情報） */
@@ -649,9 +656,6 @@ public class SyncRunner {
         return errors;
     }
 
-    /** dry-run で取得したプロジェクト全体のチケットのキー */
-    private static final long FULL_PROJECT = -1L;
-
     /**
      * 今回の実行で取得するチケットの範囲を返します。
      *
@@ -669,25 +673,46 @@ public class SyncRunner {
     }
 
     /**
-     * 同期先プロジェクトのチケットを取得します（クローズ済みを含む、サブプロジェクトは含まない）。
+     * ファイルの同期に使うチケットを取得します（クローズ済みを含む、サブプロジェクトは含まない）。
      * <p>
-     * ルートチケットを指定した場合は、ルートチケットごとに1回だけその配下（子孫。ルート自身は含まない）を取得して
-     * 合わせます。null ならプロジェクト全体を取得します。dry-run では Redmine を変更しないため、
-     * 同じ範囲は2回目以降は取得済みの一覧を使います。
+     * ルートチケットがあればその配下（子孫。ルート自身は含まない）、なければプロジェクト全体です。
+     * 同じ範囲の全件取得は原則として実行中に1回だけで、2つ目以降のファイルでは前回から変更のあったチケットだけを
+     * 取得して反映します（{@link IssueSnapshotCache}。dry-run では取得済みの一覧をそのまま使う）。
+     * </p>
+     *
+     * @param reusable 同じ範囲をほかのファイルでも使う場合は true
+     * @return チケットID → チケット情報（呼び出し側で変更してよい新しい Map）
+     */
+    private static Map<Long, Map<String, Object>> issuesForFile(FileJob job, boolean reusable, RedmineClient client,
+            RunState state, FileLogger logger) {
+        Long root = job.rootIssueId;
+        logger.info("Fetching issues " + (root == null ? "" : "under root #" + root + " ") + "of project "
+                + client.getProjectId() + " from Redmine...");
+        Map<Long, Map<String, Object>> issues = state.snapshots.get(root,
+                root == null ? null : state.rootIssues.get(root), reusable, state.dryRun, client, logger);
+        logger.info("Fetched " + issues.size() + " issues" + (root == null ? "" : " under root #" + root)
+                + " (closed included, subprojects excluded)");
+        return issues;
+    }
+
+    /**
+     * 論理削除・親チケットの自動完了の判定に使うチケットを、Redmine から全件取得し直します（取得済みの一覧は使わない）。
+     * <p>
+     * ルートチケットを指定した場合は、ルートチケットごとに1回だけその配下を取得して合わせます。
+     * null ならプロジェクト全体を取得します。
      * </p>
      *
      * @param roots ルートチケット（null ならプロジェクト全体）
-     * @param purpose ログに出す目的（null なら出さない）
+     * @param purpose ログに出す目的
      * @return チケットID → チケット情報（呼び出し側で変更してよい新しい Map）
      */
-    private Map<Long, Map<String, Object>> fetchIssues(Set<Long> roots, RedmineClient client, String purpose,
+    private static Map<Long, Map<String, Object>> fetchIssues(Set<Long> roots, RedmineClient client, String purpose,
             RunState state, FileLogger logger) {
-        String suffix = purpose == null ? "..." : " (" + purpose + ")...";
+        String suffix = " (" + purpose + ")...";
         if (roots == null) {
             logger.info("Fetching issues of project " + client.getProjectId() + " from Redmine" + suffix);
-            Map<Long, Map<String, Object>> issues = state.dryRun
-                    ? state.dryRunFetched.computeIfAbsent(FULL_PROJECT, key -> client.listProjectIssues())
-                    : client.listProjectIssues();
+            state.finalFetches++;
+            Map<Long, Map<String, Object>> issues = client.listProjectIssues();
             logger.info("Fetched " + issues.size() + " issues (closed included, subprojects excluded)");
             return new LinkedHashMap<>(issues);
         }
@@ -699,9 +724,8 @@ public class SyncRunner {
             if (issues.containsKey(root)) {
                 continue; // 別のルートチケットの配下にあるルートチケット（配下も取得済み）
             }
-            issues.putAll(state.dryRun
-                    ? state.dryRunFetched.computeIfAbsent(root, client::listIssueDescendants)
-                    : client.listIssueDescendants(root));
+            state.finalFetches++;
+            issues.putAll(client.listIssueDescendants(root));
         }
         logger.info("Fetched " + issues.size() + " issues under root " + String.join(", ", labels)
                 + " (closed included, subprojects excluded)");
@@ -1130,7 +1154,7 @@ public class SyncRunner {
      * 1つのファイルを同期します（ユーザー → グループの Upsert、チケットの作成・更新、IDの書き戻し）。
      * 論理削除はここでは行いません（すべてのファイルの同期後に1回だけ行う）。
      */
-    private void syncFile(FileJob job, boolean multi, ProjectConfig projectConfig, SyncConfig syncConfig,
+    private void syncFile(FileJob job, boolean multi, boolean reusableIssues, ProjectConfig projectConfig, SyncConfig syncConfig,
             RedmineClient client, boolean dryRun, boolean forceUpdate, RunState state, FileLogger logger)
             throws IOException {
         String filePath = job.filePath;
@@ -1174,9 +1198,8 @@ public class SyncRunner {
 
             // 同期先プロジェクトのチケットを取得（DBの代わりにRedmineの現在の状態を正とする。
             // ルートチケットがあればその配下だけ、なければプロジェクト全体。
-            // 複数ファイルの場合はファイルごとに取得し直し、前のファイルで作成したチケットも見えるようにする）
-            Map<Long, Map<String, Object>> projectIssues = fetchIssues(
-                    job.rootIssueId == null ? null : Set.of(job.rootIssueId), client, null, state, logger);
+            // 複数ファイルの場合、2つ目以降は変更のあったチケットだけを取得し、前のファイルで作成したチケットも見えるようにする）
+            Map<Long, Map<String, Object>> projectIssues = issuesForFile(job, reusableIssues, client, state, logger);
             if (dryRun) {
                 Map<Long, Map<String, Object>> merged = new LinkedHashMap<>(state.lastIssues);
                 merged.putAll(projectIssues);
